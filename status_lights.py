@@ -24,7 +24,6 @@ import sys
 import uuid
 
 RANKS = {"blocked": 0, "done": 1, "working": 2, "idle": 3, "unknown": 4}
-FINISHED = {"done", "idle"}
 EVENTS = {"pane.agent_status_changed", "workspace.focused", "tab.focused",
           "workspace.created", "pane.closed"}
 MAX_REPLY = 4 * 1024 * 1024
@@ -56,7 +55,13 @@ def recency(space, agents):
     if status == "blocked":
         seqs = [agent.get("state_change_seq") for agent in mine
                 if agent.get("agent_status") == "blocked"]
-    elif status in FINISHED:
+    elif status == "done":
+        # Prefer the completion_seq of actually unseen (done) panes so a seen
+        # idle sibling pane cannot inflate a stale background tab's recency.
+        done_seqs = [agent.get("completion_seq") for agent in mine
+                     if agent.get("agent_status") == "done"]
+        seqs = done_seqs or [agent.get("completion_seq") for agent in mine]
+    elif status == "idle":
         seqs = [agent.get("completion_seq") for agent in mine]
     else:
         return None

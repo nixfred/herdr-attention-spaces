@@ -120,6 +120,17 @@ class StatusLightsTest(Harness):
         self.assertFalse(status_lights.run(self.env, now=True))
         self.assertEqual(self.moves, [])
 
+    def test_stale_done_tab_does_not_steal_seen_sibling_completion_seq(self):
+        # Regression 2026-12-09: a workspace with an old unseen background tab
+        # (done, cseq=675) and a newer viewed tab (idle, cseq=1726) must rank
+        # by its done tab (675), below a genuinely fresh finish (done, cseq=1700).
+        self.populate([("stale_pair", "done", 675), ("fresh_done", "done", 1700)])
+        self.agents.append({"workspace_id": "stale_pair", "pane_id": "stale_pair:p2",
+                            "agent_status": "idle", "state_change_seq": 1726,
+                            "completion_seq": 1726})
+        status_lights.run(self.env, now=True)
+        self.assertEqual(self.ids(), ["fresh_done", "stale_pair"])
+
 
 class LockedContractTest(Harness):
     """Fred, 2026-10-08: "projects that need attn OR just finished running should
