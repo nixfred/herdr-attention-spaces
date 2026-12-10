@@ -12,10 +12,12 @@ class Harness(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.env = {"HERDR_SOCKET_PATH": "/tmp/test-herdr.sock",
-                    "HERDR_PLUGIN_STATE_DIR": self.tmp.name}
+                    "HERDR_PLUGIN_STATE_DIR": self.tmp.name,
+                    "HERDR_PLUGIN_CONFIG_DIR": self.tmp.name}
         self.spaces = []
         self.agents = []
         self.moves = []
+        self.metadata_calls = []
         self.focus = "pulse"
         self.mock = patch.object(status_lights, "request", self.request)
         self.mock.start()
@@ -49,6 +51,18 @@ class Harness(unittest.TestCase):
             return {"workspaces": list(self.spaces)}
         if method == "agent.list":
             return {"agents": list(self.agents)}
+        if method == "workspace.report_metadata":
+            self.metadata_calls.append(params)
+            for space in self.spaces:
+                if space["workspace_id"] == params["workspace_id"]:
+                    tokens = dict(space.get("tokens") or {})
+                    for k, v in params["tokens"].items():
+                        if v is None:
+                            tokens.pop(k, None)
+                        else:
+                            tokens[k] = v
+                    space["tokens"] = tokens
+            return {}
         self.assertEqual(method, "workspace.move_block")
         self.assertIsNone(params["before_workspace_id"])
         self.moves.append(params)
@@ -206,6 +220,54 @@ class LockedContractTest(Harness):
         self.populate([("w2", "working"), ("u1", "unknown"), ("w1", "working"), ("u2", "unknown")])
         status_lights.run(self.env, now=True)
         self.assertEqual(self.ids(), ["w2", "w1", "u1", "u2"])
+
+
+class PinnedTopTest(Harness):
+    def write_pins(self, payload):
+        (Path(self.tmp.name) / "pinned.json").write_text(json.dumps(payload), encoding="utf-8")
+
+    def test_pinned_stay_locked_above_blocked_and_done_in_exact_order(self):
+        self.write_pins({"pinned": ["PinA", "PinB", "PinC"], "break_text": "----"})
+        self.populate([
+            ("alert", "blocked", 90),
+            ("fresh", "done", 80),
+            ("PinC", "unknown"),
+            ("busy", "working"),
+            ("PinA", "idle", 10),
+            ("PinB", "done", 20),
+            ("old", "idle", 5),
+            ("shell", "unknown"),
+        ])
+        status_lights.run(self.env, now=True)
+        self.assertEqual(self.ids(), ["PinA", "PinB", "PinC", "alert", "fresh", "busy", "old", "shell"])
+        # Divider token set only on the last pinned workspace (PinC)
+        tokens_by_id = {s["workspace_id"]: s.get("tokens", {}) for s in self.spaces}
+        self.assertEqual(tokens_by_id["PinC"].get("pin_break"), "----")
+        self.assertNotIn("pin_break", tokens_by_id["PinA"])
+        self.assertNotIn("pin_break", tokens_by_id["PinB"])
+        self.assertNotIn("pin_break", tokens_by_id["alert"])
+
+    def test_missing_pins_skipped_and_case_insensitive_match(self):
+        self.write_pins({"pinned": ["pina", "NotPresent", "PINB"]})
+        self.populate([("other", "blocked", 50), ("PinB", "unknown"), ("PinA", "idle")])
+        status_lights.run(self.env, now=True)
+        self.assertEqual(self.ids(), ["PinA", "PinB", "other"])
+        self.assertEqual(self.spaces[1].get("tokens", {}).get("pin_break"), status_lights.DEFAULT_BREAK_TEXT)
+
+    def test_pin_break_moves_and_is_idempotent(self):
+        self.write_pins({"pinned": ["PinA", "PinB"], "break_text": "===="})
+        self.populate([("PinA", "idle"), ("PinB", "unknown"), ("other", "working")])
+        self.assertTrue(status_lights.run(self.env, now=True))
+        self.assertEqual(len(self.metadata_calls), 1)
+        # Second sweep with nothing changed performs zero API writes
+        self.assertFalse(status_lights.run(self.env, now=True))
+        self.assertEqual(len(self.metadata_calls), 1)
+        # Updating pinned.json moves divider from PinB to PinA and clears PinB
+        self.write_pins({"pinned": ["PinA"], "break_text": "===="})
+        self.assertTrue(status_lights.run(self.env, now=True))
+        tokens_by_id = {s["workspace_id"]: s.get("tokens", {}) for s in self.spaces}
+        self.assertEqual(tokens_by_id["PinA"].get("pin_break"), "====")
+        self.assertNotIn("pin_break", tokens_by_id["PinB"])
 
 if __name__ == "__main__":
     unittest.main()

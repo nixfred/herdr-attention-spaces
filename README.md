@@ -46,4 +46,23 @@ Vic runs the same `status_lights.py` under its older plugin ID
 `pi.attention-first` in `~/Projects/herdr-attention-first`. Update both hosts
 together and compare sha256.
 
-Validation: `python3 -m unittest test_status_lights -v` (20 tests).
+## Optional pinned projects & visual break
+
+Drop a `pinned.json` file in the plugin config directory
+(`~/.config/herdr/plugins/config/pi.attention-spaces/pinned.json`):
+
+```json
+{
+  "pinned": ["Project A", "Project B"],
+  "break_text": "──────────────────────"
+}
+```
+
+Pinned workspaces stay locked at the top in their exact configured order
+regardless of status (matched by `workspace_id` or case-insensitive label;
+missing names are skipped). Everything below them sorts in light order. The
+plugin sets a `$pin_break` metadata token on the last matched pinned workspace
+so `[ui.sidebar.spaces]` in `config.toml` can render a divider row directly
+below the pinned block without adding a dummy workspace.
+
+Validation: `python3 -m unittest test_status_lights -v` (24 tests).
