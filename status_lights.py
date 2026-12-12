@@ -29,7 +29,11 @@ EVENTS = {"pane.agent_status_changed", "workspace.focused", "tab.focused",
 MAX_REPLY = 4 * 1024 * 1024
 PIN_SOURCE = "status-lights"
 PIN_BREAK_TOKEN = "pin_break"
+PIN_TOKEN = "pin"
+VIEWER_TOKEN = "car"
 DEFAULT_BREAK_TEXT = "──────────────────────"
+DEFAULT_VIEWER_BADGE = "CAR"
+MAX_HUD_CHARS = 78
 
 
 def request(socket_path, method, params):
@@ -47,6 +51,98 @@ def request(socket_path, method, params):
     if response.get("id") != request_id or "error" in response:
         raise RuntimeError("Herdr API failed: " + str(response.get("error", "wrong response id")))
     return response["result"]
+
+
+def notify(socket_path, title, body=None):
+    params = {"title": title, "sound": "none"}
+    if body:
+        params["body"] = body
+    try:
+        request(socket_path, "notification.show", params)
+    except (OSError, ValueError, RuntimeError):
+        pass
+
+
+def unix_http_json(socket_path, method, path, payload=None, timeout=0.5):
+    if not socket_path or not os.path.exists(socket_path):
+        return None
+    body_bytes = json.dumps(payload).encode("utf-8") if payload is not None else b""
+    headers = [
+        f"{method} {path} HTTP/1.1",
+        "Host: localhost",
+        "Connection: close",
+    ]
+    if payload is not None:
+        headers.append("Content-Type: application/json")
+        headers.append(f"Content-Length: {len(body_bytes)}")
+    raw_req = ("\r\n".join(headers) + "\r\n\r\n").encode("utf-8") + body_bytes
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+            conn.settimeout(timeout)
+            conn.connect(socket_path)
+            conn.sendall(raw_req)
+            chunks = []
+            while True:
+                data = conn.recv(65536)
+                if not data:
+                    break
+                chunks.append(data)
+        raw = b"".join(chunks)
+        sep = raw.find(b"\r\n\r\n")
+        if sep < 0:
+            return None
+        head = raw[:sep].decode("utf-8", errors="replace")
+        body = raw[sep + 4:]
+        status_line = head.split("\r\n", 1)[0]
+        parts = status_line.split()
+        code = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else 0
+        if "transfer-encoding: chunked" in head.lower():
+            body = _decode_chunked(body)
+        parsed = json.loads(body.decode("utf-8")) if body.strip() else {}
+        return {"status": code, "body": parsed}
+    except (OSError, ValueError):
+        return None
+
+
+def _decode_chunked(data):
+    out = bytearray()
+    idx = 0
+    length = len(data)
+    while idx < length:
+        nl = data.find(b"\r\n", idx)
+        if nl < 0:
+            break
+        size_hex = data[idx:nl].split(b";", 1)[0].strip()
+        try:
+            size = int(size_hex, 16)
+        except ValueError:
+            break
+        if size == 0:
+            break
+        start = nl + 2
+        out.extend(data[start:start + size])
+        idx = start + size + 2
+    return bytes(out)
+
+
+def read_viewer_status(socket_path):
+    res = unix_http_json(socket_path, "GET", "/status", timeout=0.35)
+    if not res or res["status"] != 200 or not isinstance(res["body"], dict):
+        return None
+    return res["body"]
+
+
+def active_viewer_workspace(viewer_status):
+    if not isinstance(viewer_status, dict):
+        return None
+    if not viewer_status.get("car_online"):
+        return None
+    if viewer_status.get("screen") == "core":
+        return None
+    pane = viewer_status.get("active_pane")
+    if isinstance(pane, str) and ":" in pane:
+        return pane.split(":", 1)[0]
+    return None
 
 
 def recency(space, agents):
@@ -72,24 +168,78 @@ def recency(space, agents):
     return max(seqs) if seqs else None
 
 
-def load_pin_config(environ):
+def resolve_config_dir(environ):
     config_dir = environ.get("HERDR_PLUGIN_CONFIG_DIR")
+    if config_dir:
+        return Path(config_dir)
+    base = Path.home() / ".config" / "herdr" / "plugins" / "config"
+    for name in ("pi.attention-spaces", "pi.attention-first"):
+        candidate = base / name
+        if (candidate / "pinned.json").is_file():
+            return candidate
+    return None
+
+
+def resolve_socket_path(environ):
+    return environ.get("HERDR_SOCKET_PATH") or str(Path.home() / ".config" / "herdr" / "herdr.sock")
+
+
+def resolve_state_dir(environ):
+    state = environ.get("HERDR_PLUGIN_STATE_DIR")
+    if state:
+        return Path(state)
+    return Path.home() / ".local" / "state" / "herdr" / "plugins" / "pi.attention-spaces"
+
+
+def load_config(environ):
+    default = {
+        "pinned": [],
+        "break_text": DEFAULT_BREAK_TEXT,
+        "pin_marker": "",
+        "viewer_status_socket": "",
+        "viewer_badge": DEFAULT_VIEWER_BADGE,
+        "raw": {},
+        "path": None,
+    }
+    config_dir = resolve_config_dir(environ)
     if not config_dir:
-        return [], DEFAULT_BREAK_TEXT
-    path = Path(config_dir) / "pinned.json"
+        return default
+    path = config_dir / "pinned.json"
+    default["path"] = path
     if not path.is_file():
-        return [], DEFAULT_BREAK_TEXT
+        return default
     data = json.loads(path.read_text(encoding="utf-8"))
     if isinstance(data, list):
-        raw_pinned, break_text = data, DEFAULT_BREAK_TEXT
+        raw_pinned = data
+        raw_obj = {"pinned": raw_pinned}
     elif isinstance(data, dict):
         raw_pinned = data.get("pinned", [])
-        raw_break = data.get("break_text", DEFAULT_BREAK_TEXT)
-        break_text = raw_break if isinstance(raw_break, str) else DEFAULT_BREAK_TEXT
+        raw_obj = dict(data)
     else:
         raise ValueError("pinned.json must be a JSON object or array")
     pinned = [item.strip() for item in raw_pinned if isinstance(item, str) and item.strip()]
-    return pinned, break_text
+    raw_break = raw_obj.get("break_text", DEFAULT_BREAK_TEXT)
+    break_text = raw_break if isinstance(raw_break, str) else DEFAULT_BREAK_TEXT
+    raw_marker = raw_obj.get("pin_marker", "")
+    pin_marker = raw_marker if isinstance(raw_marker, str) else ""
+    raw_sock = raw_obj.get("viewer_status_socket", "")
+    viewer_sock = raw_sock.strip() if isinstance(raw_sock, str) else ""
+    raw_badge = raw_obj.get("viewer_badge", DEFAULT_VIEWER_BADGE)
+    viewer_badge = raw_badge.strip() if isinstance(raw_badge, str) and raw_badge.strip() else DEFAULT_VIEWER_BADGE
+    return {
+        "pinned": pinned,
+        "break_text": break_text,
+        "pin_marker": pin_marker,
+        "viewer_status_socket": viewer_sock,
+        "viewer_badge": viewer_badge,
+        "raw": raw_obj,
+        "path": path,
+    }
+
+
+def load_pin_config(environ):
+    cfg = load_config(environ)
+    return cfg["pinned"], cfg["break_text"]
 
 
 def pin_rank(space, pinned):
@@ -116,28 +266,59 @@ def ordered(workspaces, agents=(), pinned=()):
     return sorted(workspaces, key=key)
 
 
-def sync_pin_break(socket_path, wanted, pinned, break_text):
+def sync_tokens(socket_path, wanted, pinned, break_text, pin_marker="",
+                viewer_wid=None, viewer_badge=DEFAULT_VIEWER_BADGE, manage_viewer=False):
     pinned_ids = [space["workspace_id"] for space in wanted if pin_rank(space, pinned) is not None]
+    pinned_set = set(pinned_ids)
     has_unpinned = len(pinned_ids) < len(wanted)
-    target_id = pinned_ids[-1] if (pinned_ids and has_unpinned and break_text) else None
+    break_target = pinned_ids[-1] if (pinned_ids and has_unpinned and break_text) else None
     changed = False
     for space in wanted:
         wid = space["workspace_id"]
         tokens = space.get("tokens") or {}
-        current = tokens.get(PIN_BREAK_TOKEN)
-        if wid == target_id:
-            if current != break_text:
-                request(socket_path, "workspace.report_metadata", {
-                    "workspace_id": wid,
-                    "source": PIN_SOURCE,
-                    "tokens": {PIN_BREAK_TOKEN: break_text},
-                })
-                changed = True
-        elif current is not None:
+        updates = {}
+
+        want_break = break_text if wid == break_target else None
+        cur_break = tokens.get(PIN_BREAK_TOKEN)
+        if want_break != cur_break:
+            updates[PIN_BREAK_TOKEN] = want_break
+
+        want_pin = pin_marker if (pin_marker and wid in pinned_set) else None
+        cur_pin = tokens.get(PIN_TOKEN)
+        if want_pin != cur_pin:
+            updates[PIN_TOKEN] = want_pin
+
+        if manage_viewer:
+            want_car = viewer_badge if (viewer_wid and wid == viewer_wid) else None
+            cur_car = tokens.get(VIEWER_TOKEN)
+            if want_car != cur_car:
+                updates[VIEWER_TOKEN] = want_car
+
+        if updates:
             request(socket_path, "workspace.report_metadata", {
                 "workspace_id": wid,
                 "source": PIN_SOURCE,
-                "tokens": {PIN_BREAK_TOKEN: None},
+                "tokens": updates,
+            })
+            changed = True
+    return changed
+
+
+def sync_pin_break(socket_path, wanted, pinned, break_text):
+    return sync_tokens(socket_path, wanted, pinned, break_text)
+
+
+def sync_viewer_only(socket_path, spaces, viewer_wid, viewer_badge=DEFAULT_VIEWER_BADGE):
+    changed = False
+    for space in spaces:
+        wid = space["workspace_id"]
+        tokens = space.get("tokens") or {}
+        want = viewer_badge if (viewer_wid and wid == viewer_wid) else None
+        if tokens.get(VIEWER_TOKEN) != want:
+            request(socket_path, "workspace.report_metadata", {
+                "workspace_id": wid,
+                "source": PIN_SOURCE,
+                "tokens": {VIEWER_TOKEN: want},
             })
             changed = True
     return changed
@@ -149,10 +330,14 @@ def run(environ, now=False):
         name = event.get("event", "")
         if name not in EVENTS and name not in {value.replace(".", "_") for value in EVENTS}:
             return False
-    socket_path = environ["HERDR_SOCKET_PATH"]
-    state_dir = Path(environ["HERDR_PLUGIN_STATE_DIR"])
+    socket_path = resolve_socket_path(environ)
+    state_dir = resolve_state_dir(environ)
     state_dir.mkdir(parents=True, exist_ok=True)
-    pinned, break_text = load_pin_config(environ)
+    cfg = load_config(environ)
+    pinned = cfg["pinned"]
+    viewer_sock = cfg["viewer_status_socket"]
+    viewer_status = read_viewer_status(viewer_sock) if viewer_sock else None
+    viewer_wid = active_viewer_workspace(viewer_status)
     key = hashlib.sha256(socket_path.encode()).hexdigest()[:24]
     with (state_dir / (key + ".lights.lock")).open("a+") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -161,10 +346,16 @@ def run(environ, now=False):
         spaces = request(socket_path, "workspace.list", {})["workspaces"]
         agents = request(socket_path, "agent.list", {}).get("agents", [])
         wanted = ordered(spaces, agents, pinned)
-        divider_changed = sync_pin_break(socket_path, wanted, pinned, break_text)
+        tokens_changed = sync_tokens(
+            socket_path, wanted, pinned, cfg["break_text"],
+            pin_marker=cfg["pin_marker"],
+            viewer_wid=viewer_wid,
+            viewer_badge=cfg["viewer_badge"],
+            manage_viewer=bool(viewer_sock),
+        )
         ids = [space["workspace_id"] for space in wanted]
         if ids == [space["workspace_id"] for space in spaces]:
-            return divider_changed
+            return tokens_changed
         request(socket_path, "workspace.move_block", {
             "workspace_ids": ids, "before_workspace_id": None,
         })
@@ -175,9 +366,183 @@ def run(environ, now=False):
         return True
 
 
+def toggle_pin(environ):
+    socket_path = resolve_socket_path(environ)
+    state_dir = resolve_state_dir(environ)
+    state_dir.mkdir(parents=True, exist_ok=True)
+    config_dir = resolve_config_dir(environ)
+    if config_dir is None:
+        config_dir = Path.home() / ".config" / "herdr" / "plugins" / "config" / "pi.attention-spaces"
+    config_dir.mkdir(parents=True, exist_ok=True)
+    cfg = load_config(environ)
+    pin_path = cfg["path"] or (config_dir / "pinned.json")
+    key = hashlib.sha256(socket_path.encode()).hexdigest()[:24]
+    with (state_dir / (key + ".lights.lock")).open("a+") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        spaces = request(socket_path, "workspace.list", {})["workspaces"]
+        agents = request(socket_path, "agent.list", {}).get("agents", [])
+        target_wid = (environ.get("HERDR_WORKSPACE_ID")
+                      or environ.get("HERDR_ACTIVE_WORKSPACE_ID")
+                      or next((s["workspace_id"] for s in spaces if s.get("focused")), None))
+        target = next((s for s in spaces if s["workspace_id"] == target_wid), None)
+        if target is None:
+            raise RuntimeError("No target workspace found to pin or unpin")
+        label = str(target.get("label") or target["workspace_id"]).strip()
+        pinned = list(cfg["pinned"])
+        idx = pin_rank(target, pinned)
+        if idx is not None:
+            pinned.pop(idx)
+            action = "Unpinned"
+        else:
+            pinned.append(label)
+            action = "Pinned"
+        raw_obj = dict(cfg["raw"]) if isinstance(cfg["raw"], dict) else {}
+        raw_obj["pinned"] = pinned
+        raw_obj.setdefault("break_text", cfg["break_text"])
+        tmp_path = pin_path.with_suffix(".json.tmp." + str(os.getpid()))
+        tmp_path.write_text(json.dumps(raw_obj, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        os.replace(tmp_path, pin_path)
+
+        viewer_sock = cfg["viewer_status_socket"]
+        viewer_status = read_viewer_status(viewer_sock) if viewer_sock else None
+        viewer_wid = active_viewer_workspace(viewer_status)
+        wanted = ordered(spaces, agents, pinned)
+        sync_tokens(
+            socket_path, wanted, pinned, cfg["break_text"],
+            pin_marker=cfg["pin_marker"],
+            viewer_wid=viewer_wid,
+            viewer_badge=cfg["viewer_badge"],
+            manage_viewer=bool(viewer_sock),
+        )
+        ids = [space["workspace_id"] for space in wanted]
+        if ids != [space["workspace_id"] for space in spaces]:
+            request(socket_path, "workspace.move_block", {
+                "workspace_ids": ids, "before_workspace_id": None,
+            })
+        notify(socket_path, f"{action}: {label}", f"{len(pinned)} pinned at top")
+        print(f"{action}: {label} ({len(pinned)} pinned)", flush=True)
+        return action
+
+
+def push_viewer(environ):
+    socket_path = resolve_socket_path(environ)
+    cfg = load_config(environ)
+    viewer_sock = cfg["viewer_status_socket"]
+    if not viewer_sock:
+        notify(socket_path, "Viewer bridge not configured", "Set viewer_status_socket in pinned.json")
+        return False
+    spaces = request(socket_path, "workspace.list", {})["workspaces"]
+    agents = request(socket_path, "agent.list", {}).get("agents", [])
+    target_wid = (environ.get("HERDR_ACTIVE_WORKSPACE_ID")
+                  or environ.get("HERDR_WORKSPACE_ID")
+                  or next((s["workspace_id"] for s in spaces if s.get("focused")), None))
+    active_pid = environ.get("HERDR_ACTIVE_PANE_ID") or environ.get("HERDR_PANE_ID")
+    ws = next((s for s in spaces if s["workspace_id"] == target_wid), None)
+    label = str(ws.get("label") or target_wid or "workspace") if ws else (target_wid or "workspace")
+
+    mine = [a for a in agents if a.get("workspace_id") == target_wid and a.get("pane_id")]
+    if not mine:
+        notify(socket_path, f"No agent pane in {label}", "Start an agent tab to display on viewer")
+        return False
+    active_tab = ws.get("active_tab_id") if ws else None
+    mine.sort(key=lambda a: (
+        0 if a.get("pane_id") == active_pid else 1,
+        0 if a.get("agent_status") == "blocked" else 1,
+        0 if active_tab and a.get("tab_id") == active_tab else 1,
+        0 if a.get("agent_status") == "working" else 1,
+        -(a.get("state_change_seq") or 0),
+    ))
+    pane_id = mine[0]["pane_id"]
+    sel = unix_http_json(viewer_sock, "POST", "/select", {"pane": pane_id}, timeout=1.5)
+    if not sel or sel["status"] != 200:
+        err = (sel or {}).get("body", {}).get("message", "viewer bridge unreachable or no active session")
+        notify(socket_path, f"{cfg['viewer_badge']} push failed", str(err))
+        return False
+    unix_http_json(viewer_sock, "POST", "/screen", {"screen": "panes"}, timeout=1.5)
+    sync_viewer_only(socket_path, spaces, target_wid, viewer_badge=cfg["viewer_badge"])
+    notify(socket_path, f"Sent to {cfg['viewer_badge']}: {label}", pane_id)
+    print(f"Sent to {cfg['viewer_badge']}: {label} ({pane_id})", flush=True)
+    return True
+
+
+def format_hud(spaces, viewer_status=None, viewer_badge=DEFAULT_VIEWER_BADGE):
+    counts = {"blocked": 0, "done": 0, "working": 0}
+    for space in spaces:
+        st = space.get("agent_status")
+        if st in counts:
+            counts[st] += 1
+    light_parts = []
+    if counts["blocked"]:
+        light_parts.append(f"×{counts['blocked']}")
+    if counts["done"]:
+        light_parts.append(f"✓{counts['done']}")
+    if counts["working"]:
+        light_parts.append(f"◐{counts['working']}")
+    segments = [" ".join(light_parts) if light_parts else "○"]
+
+    if isinstance(viewer_status, dict):
+        if viewer_status.get("car_online"):
+            if viewer_status.get("screen") == "core":
+                segments.append(f"{viewer_badge} Core")
+            elif viewer_status.get("active_label"):
+                lbl = str(viewer_status["active_label"]).strip()
+                if len(lbl) > 16:
+                    lbl = lbl[:15] + "…"
+                segments.append(f"{viewer_badge} {lbl}")
+            else:
+                segments.append(f"{viewer_badge} live")
+        elif viewer_status.get("relay_connected") and viewer_status.get("active"):
+            segments.append(f"{viewer_badge} rdy")
+
+        pulse = viewer_status.get("core_pulse")
+        if isinstance(pulse, dict) and isinstance(pulse.get("score"), (int, float)):
+            score = int(round(pulse["score"]))
+            red = int(pulse.get("red") or 0)
+            amber = int(pulse.get("amber") or 0)
+            grade = str(pulse.get("grade") or "").strip()
+            tag = f"CORE {score}%"
+            if red > 0:
+                tag += f" R{red}"
+            elif amber > 0:
+                tag += f" A{amber}"
+            elif grade:
+                tag += f" {grade}"
+            segments.append(tag)
+
+    text = " │ ".join(segments)
+    if len(text) > MAX_HUD_CHARS:
+        text = text[:MAX_HUD_CHARS - 1] + "…"
+    return text
+
+
+def run_hud(environ):
+    socket_path = resolve_socket_path(environ)
+    cfg = load_config(environ)
+    spaces = request(socket_path, "workspace.list", {})["workspaces"]
+    viewer_sock = cfg["viewer_status_socket"]
+    viewer_status = read_viewer_status(viewer_sock) if viewer_sock else None
+    if viewer_sock:
+        viewer_wid = active_viewer_workspace(viewer_status)
+        try:
+            sync_viewer_only(socket_path, spaces, viewer_wid, viewer_badge=cfg["viewer_badge"])
+        except (OSError, ValueError, RuntimeError):
+            pass
+    out = format_hud(spaces, viewer_status, viewer_badge=cfg["viewer_badge"])
+    print(out, flush=True)
+    return out
+
+
 if __name__ == "__main__":
     try:
-        run(os.environ, now="--now" in sys.argv or "--sweep" in sys.argv)
+        if "--toggle-pin" in sys.argv:
+            toggle_pin(os.environ)
+        elif "--push-viewer" in sys.argv:
+            if not push_viewer(os.environ):
+                sys.exit(1)
+        elif "--hud" in sys.argv:
+            run_hud(os.environ)
+        else:
+            run(os.environ, now="--now" in sys.argv or "--sweep" in sys.argv)
     except (OSError, ValueError, KeyError, RuntimeError) as error:
         print("Status lights: " + str(error), file=sys.stderr)
         sys.exit(1)

@@ -18,6 +18,7 @@ class Harness(unittest.TestCase):
         self.agents = []
         self.moves = []
         self.metadata_calls = []
+        self.notifications = []
         self.focus = "pulse"
         self.mock = patch.object(status_lights, "request", self.request)
         self.mock.start()
@@ -62,6 +63,9 @@ class Harness(unittest.TestCase):
                         else:
                             tokens[k] = v
                     space["tokens"] = tokens
+            return {}
+        if method == "notification.show":
+            self.notifications.append(params)
             return {}
         self.assertEqual(method, "workspace.move_block")
         self.assertIsNone(params["before_workspace_id"])
@@ -268,6 +272,102 @@ class PinnedTopTest(Harness):
         tokens_by_id = {s["workspace_id"]: s.get("tokens", {}) for s in self.spaces}
         self.assertEqual(tokens_by_id["PinA"].get("pin_break"), "====")
         self.assertNotIn("pin_break", tokens_by_id["PinB"])
+
+    def test_pin_marker_and_toggle_pin_preserve_extra_config(self):
+        self.write_pins({
+            "pinned": ["PinA"],
+            "break_text": "----",
+            "pin_marker": "★",
+            "viewer_status_socket": "/tmp/fake-viewer.sock",
+            "viewer_badge": "CAR",
+        })
+        self.populate([("PinA", "idle", 10), ("WorkB", "working"), ("IdleC", "idle", 5)])
+        with patch.object(status_lights, "read_viewer_status", return_value=None):
+            status_lights.run(self.env, now=True)
+            tokens = {s["workspace_id"]: s.get("tokens", {}) for s in self.spaces}
+            self.assertEqual(tokens["PinA"].get("pin"), "★")
+            self.assertNotIn("pin", tokens["WorkB"])
+
+            # Pin WorkB via toggle_pin
+            env_b = dict(self.env, HERDR_WORKSPACE_ID="WorkB")
+            self.assertEqual(status_lights.toggle_pin(env_b), "Pinned")
+            self.assertEqual(self.ids(), ["PinA", "WorkB", "IdleC"])
+            saved = json.loads((Path(self.tmp.name) / "pinned.json").read_text(encoding="utf-8"))
+            self.assertEqual(saved["pinned"], ["PinA", "WorkB"])
+            self.assertEqual(saved["viewer_status_socket"], "/tmp/fake-viewer.sock")
+            self.assertEqual(saved["pin_marker"], "★")
+            self.assertEqual(self.notifications[-1]["title"], "Pinned: WorkB")
+            self.assertEqual(self.notifications[-1]["sound"], "none")
+            tokens = {s["workspace_id"]: s.get("tokens", {}) for s in self.spaces}
+            self.assertEqual(tokens["WorkB"].get("pin"), "★")
+            self.assertEqual(tokens["WorkB"].get("pin_break"), "----")
+            self.assertNotIn("pin_break", tokens["PinA"])
+
+            # Unpin WorkB via toggle_pin
+            self.assertEqual(status_lights.toggle_pin(env_b), "Unpinned")
+            tokens = {s["workspace_id"]: s.get("tokens", {}) for s in self.spaces}
+            self.assertNotIn("pin", tokens["WorkB"])
+            self.assertEqual(tokens["PinA"].get("pin_break"), "----")
+            self.assertEqual(self.notifications[-1]["title"], "Unpinned: WorkB")
+
+    def test_viewer_badge_tracks_active_pane_and_clears_on_core_screen(self):
+        self.write_pins({
+            "pinned": ["PinA"],
+            "viewer_status_socket": "/tmp/fake-viewer.sock",
+            "viewer_badge": "CAR",
+        })
+        self.populate([("PinA", "idle", 10), ("WorkB", "working")])
+        viewer_on_b = {"car_online": True, "screen": "panes", "active_pane": "WorkB:p1", "active_label": "WorkB"}
+        with patch.object(status_lights, "read_viewer_status", return_value=viewer_on_b):
+            status_lights.run(self.env, now=True)
+        tokens = {s["workspace_id"]: s.get("tokens", {}) for s in self.spaces}
+        self.assertEqual(tokens["WorkB"].get("car"), "CAR")
+        self.assertNotIn("car", tokens["PinA"])
+
+        # When viewer switches to core screen, $car badge clears
+        viewer_core = {"car_online": True, "screen": "core", "active_pane": "WorkB:p1"}
+        with patch.object(status_lights, "read_viewer_status", return_value=viewer_core):
+            status_lights.run(self.env, now=True)
+        tokens = {s["workspace_id"]: s.get("tokens", {}) for s in self.spaces}
+        self.assertNotIn("car", tokens["WorkB"])
+
+    def test_format_hud_compact_and_bounded(self):
+        self.populate([("a", "blocked", 5), ("b", "done", 4), ("c", "working"), ("d", "idle", 1)])
+        hud = status_lights.format_hud(
+            self.spaces,
+            {
+                "car_online": True,
+                "screen": "panes",
+                "active_label": "SuperLongProjectNameHere",
+                "core_pulse": {"score": 84, "grade": "B", "red": 0, "amber": 1},
+            },
+            viewer_badge="CAR",
+        )
+        self.assertIn("×1 ✓1 ◐1", hud)
+        self.assertIn("CAR SuperLongProjec…", hud)
+        self.assertIn("CORE 84% A1", hud)
+        self.assertLessEqual(len(hud), status_lights.MAX_HUD_CHARS)
+
+    def test_push_viewer_selects_pane_and_updates_badge(self):
+        self.write_pins({
+            "pinned": ["PinA"],
+            "viewer_status_socket": "/tmp/fake-viewer.sock",
+            "viewer_badge": "CAR",
+        })
+        self.populate([("PinA", "idle", 10), ("WorkB", "working")])
+        calls = []
+
+        def fake_http(sock, method, path, payload=None, timeout=0.5):
+            calls.append((method, path, payload))
+            return {"status": 200, "body": {"ok": True}}
+
+        with patch.object(status_lights, "unix_http_json", side_effect=fake_http):
+            ok = status_lights.push_viewer(dict(self.env, HERDR_ACTIVE_WORKSPACE_ID="WorkB", HERDR_ACTIVE_PANE_ID="WorkB:p1"))
+        self.assertTrue(ok)
+        self.assertEqual(calls, [("POST", "/select", {"pane": "WorkB:p1"}), ("POST", "/screen", {"screen": "panes"})])
+        tokens = {s["workspace_id"]: s.get("tokens", {}) for s in self.spaces}
+        self.assertEqual(tokens["WorkB"].get("car"), "CAR")
+        self.assertEqual(self.notifications[-1]["title"], "Sent to CAR: WorkB")
 
 if __name__ == "__main__":
     unittest.main()

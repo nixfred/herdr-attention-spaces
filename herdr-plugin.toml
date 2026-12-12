@@ -1,6 +1,6 @@
 id = "pi.attention-spaces"
 name = "Status Lights"
-version = "0.5.0"
+version = "0.6.0"
 min_herdr_version = "0.8.2"
 description = "Sort projects in status-light order: attention, just finished, working, idle, no agent."
 platforms = ["linux"]
@@ -30,3 +30,9 @@ id = "sweep"
 title = "Sort projects by status light"
 contexts = ["global", "workspace"]
 command = ["python3", "status_lights.py", "--now"]
+
+[[actions]]
+id = "toggle_pin"
+title = "Pin or unpin current project at top"
+contexts = ["global", "workspace"]
+command = ["python3", "status_lights.py", "--toggle-pin"]
