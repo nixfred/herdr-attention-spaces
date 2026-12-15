@@ -303,6 +303,57 @@ class PinnedTopTest(Harness):
         self.assertEqual(tokens_by_id["zulu"].get("pin_break"), "----")
         self.assertNotIn("pin_break", tokens_by_id["Zebra"])
 
+    def test_renaming_starred_workspace_keeps_star_updates_json_and_resorts_realtime(self):
+        self.write_pins({"pinned": ["Bravo", "Delta", "Zebra"], "break_text": "----", "pin_marker": "★"})
+        self.populate([
+            ("ws_b", "idle", 10),
+            ("ws_d", "working"),
+            ("ws_z", "unknown"),
+            ("ws_u", "blocked", 99),
+        ])
+        self.spaces[0]["label"] = "Bravo"
+        self.spaces[1]["label"] = "Delta"
+        self.spaces[2]["label"] = "Zebra"
+        self.spaces[3]["label"] = "Urgent"
+
+        # Initial sweep seeds pin_map and places Zebra at the end of pinned block
+        status_lights.run(self.env, now=True)
+        self.assertEqual([s["label"] for s in self.spaces], ["Bravo", "Delta", "Zebra", "Urgent"])
+        tokens_by_id = {s["workspace_id"]: s.get("tokens", {}) for s in self.spaces}
+        self.assertEqual(tokens_by_id["ws_z"].get("pin_break"), "----")
+
+        # Rename Zebra -> Alpha: workspace.renamed fires -> keeps star, moves to #1, divider shifts to Delta
+        for s in self.spaces:
+            if s["workspace_id"] == "ws_z":
+                s["label"] = "Alpha"
+        self.env["HERDR_PLUGIN_EVENT_JSON"] = json.dumps({
+            "event": "workspace_renamed",
+            "data": {"workspace_id": "ws_z", "label": "Alpha"},
+        })
+        self.assertTrue(status_lights.run(self.env))
+        self.assertEqual([s["label"] for s in self.spaces], ["Alpha", "Bravo", "Delta", "Urgent"])
+        saved = json.loads((Path(self.tmp.name) / "pinned.json").read_text(encoding="utf-8"))
+        self.assertEqual(saved["pinned"], ["Alpha", "Bravo", "Delta"])
+        tokens_by_id = {s["workspace_id"]: s.get("tokens", {}) for s in self.spaces}
+        self.assertEqual(tokens_by_id["ws_z"].get("pin"), "★")
+        self.assertNotIn("pin_break", tokens_by_id["ws_z"])
+        self.assertEqual(tokens_by_id["ws_d"].get("pin_break"), "----")
+
+        # Unpin Alpha via toggle_pin, then rename Alpha -> Omega -> stays unpinned!
+        self.assertEqual(status_lights.toggle_pin(dict(self.env, HERDR_WORKSPACE_ID="ws_z")), "Unpinned")
+        for s in self.spaces:
+            if s["workspace_id"] == "ws_z":
+                s["label"] = "Omega"
+        self.env["HERDR_PLUGIN_EVENT_JSON"] = json.dumps({
+            "event": "workspace_renamed",
+            "data": {"workspace_id": "ws_z", "label": "Omega"},
+        })
+        status_lights.run(self.env)
+        saved = json.loads((Path(self.tmp.name) / "pinned.json").read_text(encoding="utf-8"))
+        self.assertEqual(saved["pinned"], ["Bravo", "Delta"])
+        tokens_by_id = {s["workspace_id"]: s.get("tokens", {}) for s in self.spaces}
+        self.assertNotIn("pin", tokens_by_id["ws_z"])
+
     def test_pin_break_moves_and_is_idempotent(self):
         self.write_pins({"pinned": ["PinA", "PinB"], "break_text": "===="})
         self.populate([("PinA", "idle"), ("PinB", "unknown"), ("other", "working")])

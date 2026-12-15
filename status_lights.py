@@ -25,7 +25,7 @@ import uuid
 
 RANKS = {"blocked": 0, "done": 1, "working": 2, "idle": 3, "unknown": 4}
 EVENTS = {"pane.agent_status_changed", "workspace.focused", "tab.focused",
-          "workspace.created", "pane.closed"}
+          "workspace.created", "workspace.renamed", "pane.closed"}
 MAX_REPLY = 4 * 1024 * 1024
 PIN_SOURCE = "status-lights"
 PIN_BREAK_TOKEN = "pin_break"
@@ -188,7 +188,9 @@ def resolve_state_dir(environ):
     state = environ.get("HERDR_PLUGIN_STATE_DIR")
     if state:
         return Path(state)
-    return Path.home() / ".local" / "state" / "herdr" / "plugins" / "pi.attention-spaces"
+    config_dir = resolve_config_dir(environ)
+    plugin_name = config_dir.name if config_dir else "pi.attention-spaces"
+    return Path.home() / ".local" / "state" / "herdr" / "plugins" / plugin_name
 
 
 def load_config(environ):
@@ -340,6 +342,74 @@ def sync_viewer_only(socket_path, spaces, viewer_wid, viewer_badge=DEFAULT_VIEWE
     return changed
 
 
+def pin_map_path(state_dir, key):
+    return state_dir / (key + ".pin_map.json")
+
+
+def load_pin_map(path):
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            return {str(k): str(v) for k, v in data.items() if isinstance(k, str) and isinstance(v, str)}
+    except (OSError, ValueError):
+        pass
+    return {}
+
+
+def save_json_atomic(path, payload):
+    tmp_path = path.with_suffix(path.suffix + ".tmp." + str(os.getpid()))
+    tmp_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    os.replace(tmp_path, path)
+
+
+def reconcile_renamed_pins(spaces, cfg, pin_map):
+    """Keep STAR'ed workspaces pinned and alphabetically sorted when renamed."""
+    pinned = list(cfg["pinned"])
+    pinned_folded = {entry.casefold() for entry in pinned}
+    live_labels = {}
+    for space in spaces:
+        wid = str(space.get("workspace_id", "")).strip()
+        label = str(space.get("label") or wid).strip()
+        live_labels[wid] = label
+
+    pinned_changed = False
+    for wid, label in live_labels.items():
+        old_label = pin_map.get(wid)
+        if not old_label or old_label == label:
+            continue
+        if old_label.casefold() not in pinned_folded:
+            continue
+        other_holds_old = any(
+            other_wid != wid and other_label.casefold() == old_label.casefold()
+            for other_wid, other_label in live_labels.items()
+        )
+        if not other_holds_old:
+            pinned = [entry for entry in pinned if entry.casefold() != old_label.casefold()]
+        pinned.append(label)
+        pinned = sort_pinned_names(pinned)
+        pinned_folded = {entry.casefold() for entry in pinned}
+        pinned_changed = True
+
+    if pinned_changed and cfg.get("path") is not None:
+        raw_obj = dict(cfg["raw"]) if isinstance(cfg["raw"], dict) else {}
+        raw_obj["pinned"] = pinned
+        raw_obj.setdefault("break_text", cfg["break_text"])
+        save_json_atomic(cfg["path"], raw_obj)
+
+    next_map = {
+        wid: old_label
+        for wid, old_label in pin_map.items()
+        if wid not in live_labels and old_label.casefold() in pinned_folded
+    }
+    for space in spaces:
+        wid = str(space.get("workspace_id", "")).strip()
+        if pin_rank(space, pinned) is not None:
+            next_map[wid] = live_labels[wid]
+    return pinned, next_map, pinned_changed
+
+
 def run(environ, now=False):
     if not now:
         event = json.loads(environ["HERDR_PLUGIN_EVENT_JSON"])
@@ -350,17 +420,21 @@ def run(environ, now=False):
     state_dir = resolve_state_dir(environ)
     state_dir.mkdir(parents=True, exist_ok=True)
     cfg = load_config(environ)
-    pinned = cfg["pinned"]
     viewer_sock = cfg["viewer_status_socket"]
     viewer_status = read_viewer_status(viewer_sock) if viewer_sock else None
     viewer_wid = active_viewer_workspace(viewer_status)
     key = hashlib.sha256(socket_path.encode()).hexdigest()[:24]
+    pm_path = pin_map_path(state_dir, key)
     with (state_dir / (key + ".lights.lock")).open("a+") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         # Read after acquiring the lock: concurrent hooks and stale events
         # must always sort the current visible lights, not old event payloads.
         spaces = request(socket_path, "workspace.list", {})["workspaces"]
         agents = request(socket_path, "agent.list", {}).get("agents", [])
+        old_pin_map = load_pin_map(pm_path)
+        pinned, next_pin_map, pinned_changed = reconcile_renamed_pins(spaces, cfg, old_pin_map)
+        if next_pin_map != old_pin_map:
+            save_json_atomic(pm_path, next_pin_map)
         wanted = ordered(spaces, agents, pinned)
         tokens_changed = sync_tokens(
             socket_path, wanted, pinned, cfg["break_text"],
@@ -371,7 +445,7 @@ def run(environ, now=False):
         )
         ids = [space["workspace_id"] for space in wanted]
         if ids == [space["workspace_id"] for space in spaces]:
-            return tokens_changed
+            return tokens_changed or pinned_changed
         request(socket_path, "workspace.move_block", {
             "workspace_ids": ids, "before_workspace_id": None,
         })
@@ -393,6 +467,7 @@ def toggle_pin(environ):
     cfg = load_config(environ)
     pin_path = cfg["path"] or (config_dir / "pinned.json")
     key = hashlib.sha256(socket_path.encode()).hexdigest()[:24]
+    pm_path = pin_map_path(state_dir, key)
     with (state_dir / (key + ".lights.lock")).open("a+") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         spaces = request(socket_path, "workspace.list", {})["workspaces"]
@@ -416,9 +491,23 @@ def toggle_pin(environ):
         raw_obj = dict(cfg["raw"]) if isinstance(cfg["raw"], dict) else {}
         raw_obj["pinned"] = pinned
         raw_obj.setdefault("break_text", cfg["break_text"])
-        tmp_path = pin_path.with_suffix(".json.tmp." + str(os.getpid()))
-        tmp_path.write_text(json.dumps(raw_obj, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-        os.replace(tmp_path, pin_path)
+        save_json_atomic(pin_path, raw_obj)
+
+        old_pin_map = load_pin_map(pm_path)
+        pinned_folded = {entry.casefold() for entry in pinned}
+        next_pin_map = {
+            wid: old_label
+            for wid, old_label in old_pin_map.items()
+            if old_label.casefold() in pinned_folded
+        }
+        for space in spaces:
+            wid = str(space.get("workspace_id", "")).strip()
+            if pin_rank(space, pinned) is not None:
+                next_pin_map[wid] = str(space.get("label") or wid).strip()
+            else:
+                next_pin_map.pop(wid, None)
+        if next_pin_map != old_pin_map:
+            save_json_atomic(pm_path, next_pin_map)
 
         viewer_sock = cfg["viewer_status_socket"]
         viewer_status = read_viewer_status(viewer_sock) if viewer_sock else None
