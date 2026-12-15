@@ -1,6 +1,6 @@
 id = "pi.attention-spaces"
 name = "Status Lights"
-version = "0.6.0"
+version = "0.7.0"
 min_herdr_version = "0.8.2"
 description = "Sort projects in status-light order: attention, just finished, working, idle, no agent."
 platforms = ["linux"]

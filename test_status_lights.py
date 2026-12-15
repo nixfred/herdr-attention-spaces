@@ -230,8 +230,8 @@ class PinnedTopTest(Harness):
     def write_pins(self, payload):
         (Path(self.tmp.name) / "pinned.json").write_text(json.dumps(payload), encoding="utf-8")
 
-    def test_pinned_stay_locked_above_blocked_and_done_in_exact_order(self):
-        self.write_pins({"pinned": ["PinA", "PinB", "PinC"], "break_text": "----"})
+    def test_pinned_stay_locked_above_blocked_and_done_in_alphabetical_order(self):
+        self.write_pins({"pinned": ["PinC", "PinA", "PinB"], "break_text": "----"})
         self.populate([
             ("alert", "blocked", 90),
             ("fresh", "done", 80),
@@ -244,7 +244,7 @@ class PinnedTopTest(Harness):
         ])
         status_lights.run(self.env, now=True)
         self.assertEqual(self.ids(), ["PinA", "PinB", "PinC", "alert", "fresh", "busy", "old", "shell"])
-        # Divider token set only on the last pinned workspace (PinC)
+        # Divider token set only on the alphabetically last pinned workspace (PinC)
         tokens_by_id = {s["workspace_id"]: s.get("tokens", {}) for s in self.spaces}
         self.assertEqual(tokens_by_id["PinC"].get("pin_break"), "----")
         self.assertNotIn("pin_break", tokens_by_id["PinA"])
@@ -252,11 +252,56 @@ class PinnedTopTest(Harness):
         self.assertNotIn("pin_break", tokens_by_id["alert"])
 
     def test_missing_pins_skipped_and_case_insensitive_match(self):
-        self.write_pins({"pinned": ["pina", "NotPresent", "PINB"]})
+        self.write_pins({"pinned": ["PINB", "NotPresent", "pina"]})
         self.populate([("other", "blocked", 50), ("PinB", "unknown"), ("PinA", "idle")])
         status_lights.run(self.env, now=True)
         self.assertEqual(self.ids(), ["PinA", "PinB", "other"])
         self.assertEqual(self.spaces[1].get("tokens", {}).get("pin_break"), status_lights.DEFAULT_BREAK_TEXT)
+
+    def test_toggle_pin_auto_sorts_new_star_alphabetically_case_insensitive(self):
+        self.write_pins({"pinned": ["Zebra", "GammaUI", "Bravo-Core"], "break_text": "----", "pin_marker": "★"})
+        self.populate([
+            ("Zebra", "idle", 10),
+            ("GammaUI", "working"),
+            ("Bravo-Core", "unknown"),
+            ("alpha.service", "idle", 5),
+            ("herdr", "done", 20),
+            ("zulu", "idle", 1),
+            ("alert", "blocked", 99),
+        ])
+        status_lights.run(self.env, now=True)
+        self.assertEqual(
+            self.ids(),
+            ["Bravo-Core", "GammaUI", "Zebra", "alert", "herdr", "alpha.service", "zulu"],
+        )
+
+        # Star a lowercase project that belongs at the very top (A)
+        self.assertEqual(
+            status_lights.toggle_pin(dict(self.env, HERDR_WORKSPACE_ID="alpha.service")),
+            "Pinned",
+        )
+        saved = json.loads((Path(self.tmp.name) / "pinned.json").read_text(encoding="utf-8"))
+        self.assertEqual(saved["pinned"], ["alpha.service", "Bravo-Core", "GammaUI", "Zebra"])
+        self.assertEqual(
+            self.ids()[:4],
+            ["alpha.service", "Bravo-Core", "GammaUI", "Zebra"],
+        )
+
+        # Star a middle project (h) and a tail project (z) -> divider moves to zulu
+        self.assertEqual(status_lights.toggle_pin(dict(self.env, HERDR_WORKSPACE_ID="herdr")), "Pinned")
+        self.assertEqual(status_lights.toggle_pin(dict(self.env, HERDR_WORKSPACE_ID="zulu")), "Pinned")
+        saved = json.loads((Path(self.tmp.name) / "pinned.json").read_text(encoding="utf-8"))
+        self.assertEqual(
+            saved["pinned"],
+            ["alpha.service", "Bravo-Core", "GammaUI", "herdr", "Zebra", "zulu"],
+        )
+        self.assertEqual(
+            self.ids(),
+            ["alpha.service", "Bravo-Core", "GammaUI", "herdr", "Zebra", "zulu", "alert"],
+        )
+        tokens_by_id = {s["workspace_id"]: s.get("tokens", {}) for s in self.spaces}
+        self.assertEqual(tokens_by_id["zulu"].get("pin_break"), "----")
+        self.assertNotIn("pin_break", tokens_by_id["Zebra"])
 
     def test_pin_break_moves_and_is_idempotent(self):
         self.write_pins({"pinned": ["PinA", "PinB"], "break_text": "===="})

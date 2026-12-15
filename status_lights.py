@@ -242,6 +242,20 @@ def load_pin_config(environ):
     return cfg["pinned"], cfg["break_text"]
 
 
+def sort_pinned_names(pinned):
+    seen = set()
+    unique = []
+    for item in pinned:
+        clean = str(item).strip()
+        if not clean:
+            continue
+        folded = clean.casefold()
+        if folded not in seen:
+            seen.add(folded)
+            unique.append(clean)
+    return sorted(unique, key=lambda name: (name.casefold(), name))
+
+
 def pin_rank(space, pinned):
     if not pinned:
         return None
@@ -254,13 +268,15 @@ def pin_rank(space, pinned):
 
 
 def ordered(workspaces, agents=(), pinned=()):
-    # Pinned workspaces stay locked at the top in their exact configured order
-    # regardless of status. Everything below sorts in light order:
+    # Pinned (STAR'ed) workspaces stay locked at the top in automatic
+    # case-insensitive alphabetical order (A-Z) regardless of status.
+    # Everything below sorts in light order:
     # blocked > done > working > idle > unknown (newest first in red/teal/hollow).
     def key(space):
         pr = pin_rank(space, pinned)
         if pr is not None:
-            return (0, pr, False, 0)
+            label = str(space.get("label") or space.get("workspace_id") or "").strip()
+            return (0, label.casefold(), label, str(space.get("workspace_id") or ""))
         seq = recency(space, agents)
         return (1, RANKS.get(space.get("agent_status"), 4), seq is None, -(seq or 0))
     return sorted(workspaces, key=key)
@@ -396,6 +412,7 @@ def toggle_pin(environ):
         else:
             pinned.append(label)
             action = "Pinned"
+        pinned = sort_pinned_names(pinned)
         raw_obj = dict(cfg["raw"]) if isinstance(cfg["raw"], dict) else {}
         raw_obj["pinned"] = pinned
         raw_obj.setdefault("break_text", cfg["break_text"])
