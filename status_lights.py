@@ -20,7 +20,9 @@ import json
 import os
 from pathlib import Path
 import socket
+import subprocess
 import sys
+import time
 import uuid
 
 RANKS = {"blocked": 0, "done": 1, "working": 2, "idle": 3, "unknown": 4}
@@ -31,6 +33,8 @@ PIN_SOURCE = "status-lights"
 PIN_BREAK_TOKEN = "pin_break"
 PIN_TOKEN = "pin"
 VIEWER_TOKEN = "car"
+GIT_SYNC_TOKEN = "git_sync"
+GIT_SYNC_TTL_SECONDS = 30
 DEFAULT_BREAK_TEXT = "──────────────────────"
 DEFAULT_VIEWER_BADGE = "CAR"
 MAX_HUD_CHARS = 78
@@ -284,8 +288,89 @@ def ordered(workspaces, agents=(), pinned=()):
     return sorted(workspaces, key=key)
 
 
+def git_sync_cache_path(state_dir, key):
+    return state_dir / (key + ".git_sync.json")
+
+
+def read_git_sync_counts(cwd):
+    if not cwd or not os.path.isdir(cwd):
+        return ""
+    try:
+        res = subprocess.run(
+            ["git", "-C", cwd, "rev-list", "--left-right", "--count", "@{upstream}...HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=0.4,
+            check=False,
+        )
+        if res.returncode != 0:
+            return ""
+        parts = res.stdout.strip().split()
+        if len(parts) != 2:
+            return ""
+        behind, ahead = int(parts[0]), int(parts[1])
+        tokens = []
+        if ahead > 0:
+            tokens.append(f"↑{ahead}")
+        if behind > 0:
+            tokens.append(f"↓{behind}")
+        return "".join(tokens)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return ""
+
+
+def collect_git_sync_map(spaces, agents=(), state_dir=None, key=None, now_ts=None, ttl=GIT_SYNC_TTL_SECONDS):
+    now_val = time.time() if now_ts is None else now_ts
+    cache_path = git_sync_cache_path(state_dir, key) if (state_dir and key) else None
+    parsed_cache = {}
+    if cache_path and cache_path.is_file():
+        try:
+            raw = json.loads(cache_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                parsed_cache = raw
+        except (OSError, ValueError):
+            parsed_cache = {}
+
+    agent_cwds = {}
+    for agent in agents:
+        wid = agent.get("workspace_id")
+        acwd = str(agent.get("cwd") or "").strip()
+        if wid and acwd and (wid not in agent_cwds or agent.get("focused")):
+            agent_cwds[wid] = acwd
+
+    by_cwd = {}
+    dirty = False
+    out = {}
+    for space in spaces:
+        wid = space["workspace_id"]
+        cwd = str(space.get("cwd") or agent_cwds.get(wid) or "").strip()
+        if not cwd:
+            continue
+        if cwd not in by_cwd:
+            entry = parsed_cache.get(cwd)
+            if (
+                isinstance(entry, dict)
+                and isinstance(entry.get("ts"), (int, float))
+                and (now_val - entry["ts"]) < ttl
+                and isinstance(entry.get("val"), str)
+            ):
+                by_cwd[cwd] = entry["val"]
+            else:
+                val = read_git_sync_counts(cwd)
+                by_cwd[cwd] = val
+                parsed_cache[cwd] = {"ts": now_val, "val": val}
+                dirty = True
+        if by_cwd[cwd]:
+            out[wid] = by_cwd[cwd]
+
+    if dirty and cache_path is not None:
+        save_json_atomic(cache_path, parsed_cache)
+    return out
+
+
 def sync_tokens(socket_path, wanted, pinned, break_text, pin_marker="",
-                viewer_wid=None, viewer_badge=DEFAULT_VIEWER_BADGE, manage_viewer=False):
+                viewer_wid=None, viewer_badge=DEFAULT_VIEWER_BADGE, manage_viewer=False,
+                git_sync_map=None):
     pinned_ids = [space["workspace_id"] for space in wanted if pin_rank(space, pinned) is not None]
     pinned_set = set(pinned_ids)
     has_unpinned = len(pinned_ids) < len(wanted)
@@ -311,6 +396,12 @@ def sync_tokens(socket_path, wanted, pinned, break_text, pin_marker="",
             cur_car = tokens.get(VIEWER_TOKEN)
             if want_car != cur_car:
                 updates[VIEWER_TOKEN] = want_car
+
+        if git_sync_map is not None:
+            want_sync = git_sync_map.get(wid) or None
+            cur_sync = tokens.get(GIT_SYNC_TOKEN)
+            if want_sync != cur_sync:
+                updates[GIT_SYNC_TOKEN] = want_sync
 
         if updates:
             request(socket_path, "workspace.report_metadata", {
@@ -436,12 +527,14 @@ def run(environ, now=False):
         if next_pin_map != old_pin_map:
             save_json_atomic(pm_path, next_pin_map)
         wanted = ordered(spaces, agents, pinned)
+        git_sync_map = collect_git_sync_map(spaces, agents=agents, state_dir=state_dir, key=key)
         tokens_changed = sync_tokens(
             socket_path, wanted, pinned, cfg["break_text"],
             pin_marker=cfg["pin_marker"],
             viewer_wid=viewer_wid,
             viewer_badge=cfg["viewer_badge"],
             manage_viewer=bool(viewer_sock),
+            git_sync_map=git_sync_map,
         )
         ids = [space["workspace_id"] for space in wanted]
         if ids == [space["workspace_id"] for space in spaces]:
@@ -571,7 +664,68 @@ def push_viewer(environ):
     return True
 
 
-def format_hud(spaces, viewer_status=None, viewer_badge=DEFAULT_VIEWER_BADGE):
+def detect_stale_herdr_clients(proc_root="/proc", bin_path="/usr/bin/herdr"):
+    """Return PIDs of attached herdr client processes whose binary on disk was replaced."""
+    if not os.path.isdir(proc_root) or not os.path.exists(bin_path):
+        return []
+    stale = []
+    try:
+        for entry in os.listdir(proc_root):
+            if not entry.isdigit():
+                continue
+            pdir = os.path.join(proc_root, entry)
+            try:
+                with open(os.path.join(pdir, "cmdline"), "rb") as f:
+                    args = [part.decode("utf-8", errors="replace") for part in f.read().split(b"\x00") if part]
+                if not args:
+                    continue
+                if os.path.basename(args[0]) != "herdr":
+                    continue
+                # Skip headless server / remote-bridge / CLI subcommands; attached interactive clients
+                # run as `herdr` or `herdr --remote ...` or `herdr --session ...`
+                if len(args) > 1 and args[1] in ("server", "remote-client-bridge"):
+                    continue
+                exe_target = os.readlink(os.path.join(pdir, "exe"))
+                if exe_target.endswith(" (deleted)"):
+                    stale.append(int(entry))
+            except OSError:
+                continue
+    except OSError:
+        return []
+    return sorted(stale)
+
+
+def check_and_notify_stale_client(socket_path, state_dir, proc_root="/proc", bin_path="/usr/bin/herdr"):
+    stale = detect_stale_herdr_clients(proc_root=proc_root, bin_path=bin_path)
+    if not stale:
+        return False
+    marker_path = state_dir / "stale_client_notified.json"
+    try:
+        st = os.stat(bin_path)
+        sig = f"{st.st_dev}:{st.st_ino}:{st.st_mtime_ns}"
+    except OSError:
+        return True
+    prev = {}
+    if marker_path.is_file():
+        try:
+            prev = json.loads(marker_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            prev = {}
+    if prev.get("sig") != sig or set(stale) - set(prev.get("pids") or []):
+        notify(
+            socket_path,
+            "Herdr client outdated",
+            "Run Ctrl+Space d then herdr to load new client",
+        )
+        try:
+            state_dir.mkdir(parents=True, exist_ok=True)
+            save_json_atomic(marker_path, {"sig": sig, "pids": stale})
+        except OSError:
+            pass
+    return True
+
+
+def format_hud(spaces, viewer_status=None, viewer_badge=DEFAULT_VIEWER_BADGE, stale_client=False):
     counts = {"blocked": 0, "done": 0, "working": 0}
     for space in spaces:
         st = space.get("agent_status")
@@ -585,6 +739,9 @@ def format_hud(spaces, viewer_status=None, viewer_badge=DEFAULT_VIEWER_BADGE):
     if counts["working"]:
         light_parts.append(f"◐{counts['working']}")
     segments = [" ".join(light_parts) if light_parts else "○"]
+
+    if stale_client:
+        segments.append("↻CLI")
 
     if isinstance(viewer_status, dict):
         if viewer_status.get("car_online"):
@@ -623,6 +780,7 @@ def format_hud(spaces, viewer_status=None, viewer_badge=DEFAULT_VIEWER_BADGE):
 
 def run_hud(environ):
     socket_path = resolve_socket_path(environ)
+    state_dir = resolve_state_dir(environ)
     cfg = load_config(environ)
     spaces = request(socket_path, "workspace.list", {})["workspaces"]
     viewer_sock = cfg["viewer_status_socket"]
@@ -633,7 +791,8 @@ def run_hud(environ):
             sync_viewer_only(socket_path, spaces, viewer_wid, viewer_badge=cfg["viewer_badge"])
         except (OSError, ValueError, RuntimeError):
             pass
-    out = format_hud(spaces, viewer_status, viewer_badge=cfg["viewer_badge"])
+    stale_client = check_and_notify_stale_client(socket_path, state_dir)
+    out = format_hud(spaces, viewer_status, viewer_badge=cfg["viewer_badge"], stale_client=stale_client)
     print(out, flush=True)
     return out
 

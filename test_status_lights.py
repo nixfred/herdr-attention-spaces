@@ -354,6 +354,58 @@ class PinnedTopTest(Harness):
         tokens_by_id = {s["workspace_id"]: s.get("tokens", {}) for s in self.spaces}
         self.assertNotIn("pin", tokens_by_id["ws_z"])
 
+    def test_git_sync_tokens_cached_and_reported(self):
+        self.write_pins({"pinned": []})
+        self.populate([("ws_a", "idle"), ("ws_b", "unknown")])
+        self.spaces[0]["cwd"] = self.tmp.name
+        self.spaces[1]["cwd"] = "/nonexistent/path/xyz"
+        calls = []
+
+        def fake_git(cwd):
+            calls.append(cwd)
+            return "↑2" if cwd == self.tmp.name else ""
+
+        with patch.object(status_lights, "read_git_sync_counts", side_effect=fake_git):
+            status_lights.run(self.env, now=True)
+            tokens = {s["workspace_id"]: s.get("tokens", {}) for s in self.spaces}
+            self.assertEqual(tokens["ws_a"].get("git_sync"), "↑2")
+            self.assertNotIn("git_sync", tokens["ws_b"])
+            # Second sweep within TTL uses cache instead of spawning git again
+            status_lights.run(self.env, now=True)
+            self.assertEqual(len(calls), 2)
+
+    def test_stale_client_detection_adds_hud_badge_and_notifies_once(self):
+        fake_proc = Path(self.tmp.name) / "proc"
+        (fake_proc / "101").mkdir(parents=True)
+        (fake_proc / "101" / "cmdline").write_bytes(b"herdr\x00")
+        (fake_proc / "101" / "exe").symlink_to("/usr/bin/herdr (deleted)")
+        (fake_proc / "102").mkdir(parents=True)
+        (fake_proc / "102" / "cmdline").write_bytes(b"/usr/bin/herdr\x00server\x00")
+        (fake_proc / "102" / "exe").symlink_to("/usr/bin/herdr (deleted)")
+
+        fake_bin = Path(self.tmp.name) / "herdr-bin"
+        fake_bin.write_text("x", encoding="utf-8")
+
+        stale = status_lights.detect_stale_herdr_clients(proc_root=str(fake_proc), bin_path=str(fake_bin))
+        self.assertEqual(stale, [101])
+
+        state_dir = Path(self.tmp.name) / "state"
+        self.assertTrue(
+            status_lights.check_and_notify_stale_client(
+                self.env["HERDR_SOCKET_PATH"], state_dir, proc_root=str(fake_proc), bin_path=str(fake_bin)
+            )
+        )
+        self.assertEqual(len(self.notifications), 1)
+        self.assertEqual(self.notifications[0]["title"], "Herdr client outdated")
+        # Calling again for same PID + binary signature does not spam
+        status_lights.check_and_notify_stale_client(
+            self.env["HERDR_SOCKET_PATH"], state_dir, proc_root=str(fake_proc), bin_path=str(fake_bin)
+        )
+        self.assertEqual(len(self.notifications), 1)
+
+        hud = status_lights.format_hud([{"agent_status": "working"}], stale_client=True)
+        self.assertIn("↻CLI", hud)
+
     def test_pin_break_moves_and_is_idempotent(self):
         self.write_pins({"pinned": ["PinA", "PinB"], "break_text": "===="})
         self.populate([("PinA", "idle"), ("PinB", "unknown"), ("other", "working")])
