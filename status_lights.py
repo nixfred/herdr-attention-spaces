@@ -34,6 +34,8 @@ PIN_BREAK_TOKEN = "pin_break"
 PIN_TOKEN = "pin"
 VIEWER_TOKEN = "car"
 GIT_SYNC_TOKEN = "git_sync"
+GIT_CONFLICT_TOKEN = "conflict"
+NOTE_TOKEN = "note"
 GIT_SYNC_TTL_SECONDS = 30
 DEFAULT_BREAK_TEXT = "──────────────────────"
 DEFAULT_VIEWER_BADGE = "CAR"
@@ -368,9 +370,122 @@ def collect_git_sync_map(spaces, agents=(), state_dir=None, key=None, now_ts=Non
     return out
 
 
+def notes_file_path(environ):
+    config_dir = resolve_config_dir(environ)
+    if config_dir is None:
+        config_dir = Path.home() / ".config" / "herdr" / "plugins" / "config" / "pi.attention-spaces"
+    return config_dir / "notes.json"
+
+
+def load_notes(environ):
+    path = notes_file_path(environ)
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            return {str(k): str(v).strip() for k, v in data.items() if isinstance(k, str) and isinstance(v, str) and v.strip()}
+    except (OSError, ValueError):
+        pass
+    return {}
+
+
+def read_git_dirty_files(cwd):
+    """Return (common_git_dir, set_of_dirty_relpaths) for a git working tree."""
+    if not cwd or not os.path.isdir(cwd):
+        return None, set()
+    try:
+        common = subprocess.run(
+            ["git", "-C", cwd, "rev-parse", "--path-format=absolute", "--git-common-dir"],
+            capture_output=True, text=True, timeout=0.4, check=False,
+        )
+        if common.returncode != 0:
+            return None, set()
+        common_dir = common.stdout.strip()
+        st = subprocess.run(
+            ["git", "-C", cwd, "status", "--porcelain"],
+            capture_output=True, text=True, timeout=0.4, check=False,
+        )
+        if st.returncode != 0:
+            return common_dir, set()
+        dirty = set()
+        for line in st.stdout.splitlines():
+            if len(line) > 3:
+                rel = line[3:].strip().split(" -> ")[-1].strip('"')
+                if rel:
+                    dirty.add(rel)
+        return common_dir, dirty
+    except (OSError, subprocess.SubprocessError):
+        return None, set()
+
+
+def find_git_overlaps(spaces, agents=(), state_dir=None, key=None, now_ts=None, ttl=GIT_SYNC_TTL_SECONDS):
+    """Find files dirty in 2+ workspaces sharing the same git common dir."""
+    now_val = time.time() if now_ts is None else now_ts
+    cache_path = (state_dir / (key + ".git_dirty.json")) if (state_dir and key) else None
+    parsed_cache = {}
+    if cache_path and cache_path.is_file():
+        try:
+            raw = json.loads(cache_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                parsed_cache = raw
+        except (OSError, ValueError):
+            parsed_cache = {}
+
+    agent_cwds = {}
+    for agent in agents:
+        wid = agent.get("workspace_id")
+        acwd = str(agent.get("cwd") or "").strip()
+        if wid and acwd and (wid not in agent_cwds or agent.get("focused")):
+            agent_cwds[wid] = acwd
+
+    by_cwd = {}
+    dirty_cache = False
+    file_owners = {}  # (common_dir, relpath) -> [(wid, label, cwd)]
+    for space in spaces:
+        wid = space["workspace_id"]
+        label = str(space.get("label") or wid).strip()
+        cwd = str(space.get("cwd") or agent_cwds.get(wid) or "").strip()
+        if not cwd:
+            continue
+        if cwd not in by_cwd:
+            entry = parsed_cache.get(cwd)
+            if (
+                isinstance(entry, dict)
+                and isinstance(entry.get("ts"), (int, float))
+                and (now_val - entry["ts"]) < ttl
+                and isinstance(entry.get("files"), list)
+            ):
+                by_cwd[cwd] = (entry.get("common"), set(entry["files"]))
+            else:
+                common_dir, files = read_git_dirty_files(cwd)
+                by_cwd[cwd] = (common_dir, files)
+                parsed_cache[cwd] = {"ts": now_val, "common": common_dir, "files": sorted(files)}
+                dirty_cache = True
+        common_dir, files = by_cwd[cwd]
+        if common_dir and files:
+            for rel in files:
+                file_owners.setdefault((common_dir, rel), []).append((wid, label, cwd))
+
+    if dirty_cache and cache_path is not None:
+        save_json_atomic(cache_path, parsed_cache)
+
+    overlaps = []
+    counts_by_wid = {}
+    for (common_dir, rel), owners in sorted(file_owners.items()):
+        # Distinct workspaces (even on same or different worktree cwds)
+        distinct_wids = {wid for wid, _, _ in owners}
+        if len(distinct_wids) >= 2:
+            overlaps.append({"repo": common_dir, "file": rel, "owners": owners})
+            for wid in distinct_wids:
+                counts_by_wid[wid] = counts_by_wid.get(wid, 0) + 1
+    badges_by_wid = {wid: f"⚠{cnt}" for wid, cnt in counts_by_wid.items()}
+    return badges_by_wid, overlaps
+
+
 def sync_tokens(socket_path, wanted, pinned, break_text, pin_marker="",
                 viewer_wid=None, viewer_badge=DEFAULT_VIEWER_BADGE, manage_viewer=False,
-                git_sync_map=None):
+                git_sync_map=None, conflict_map=None, notes_map=None):
     pinned_ids = [space["workspace_id"] for space in wanted if pin_rank(space, pinned) is not None]
     pinned_set = set(pinned_ids)
     has_unpinned = len(pinned_ids) < len(wanted)
@@ -402,6 +517,20 @@ def sync_tokens(socket_path, wanted, pinned, break_text, pin_marker="",
             cur_sync = tokens.get(GIT_SYNC_TOKEN)
             if want_sync != cur_sync:
                 updates[GIT_SYNC_TOKEN] = want_sync
+
+        if conflict_map is not None:
+            want_conf = conflict_map.get(wid) or None
+            cur_conf = tokens.get(GIT_CONFLICT_TOKEN)
+            if want_conf != cur_conf:
+                updates[GIT_CONFLICT_TOKEN] = want_conf
+
+        if notes_map is not None:
+            label = str(space.get("label") or wid).strip()
+            note_txt = notes_map.get(wid) or notes_map.get(label) or ""
+            want_note = (f"✎ {note_txt[:22]}…" if len(note_txt) > 23 else f"✎ {note_txt}") if note_txt else None
+            cur_note = tokens.get(NOTE_TOKEN)
+            if want_note != cur_note:
+                updates[NOTE_TOKEN] = want_note
 
         if updates:
             request(socket_path, "workspace.report_metadata", {
@@ -528,6 +657,8 @@ def run(environ, now=False):
             save_json_atomic(pm_path, next_pin_map)
         wanted = ordered(spaces, agents, pinned)
         git_sync_map = collect_git_sync_map(spaces, agents=agents, state_dir=state_dir, key=key)
+        conflict_map, _ = find_git_overlaps(spaces, agents=agents, state_dir=state_dir, key=key)
+        notes_map = load_notes(environ)
         tokens_changed = sync_tokens(
             socket_path, wanted, pinned, cfg["break_text"],
             pin_marker=cfg["pin_marker"],
@@ -535,6 +666,8 @@ def run(environ, now=False):
             viewer_badge=cfg["viewer_badge"],
             manage_viewer=bool(viewer_sock),
             git_sync_map=git_sync_map,
+            conflict_map=conflict_map,
+            notes_map=notes_map,
         )
         ids = [space["workspace_id"] for space in wanted]
         if ids == [space["workspace_id"] for space in spaces]:
@@ -877,6 +1010,129 @@ def run_hud(environ):
     return out
 
 
+def score_agent_call(agent_status, ctx_pct, turn_count):
+    if agent_status == "blocked":
+        return "HAND OFF" if (ctx_pct is not None and ctx_pct >= 80) else "WATCH"
+    if ctx_pct is not None:
+        if ctx_pct >= 88:
+            return "HAND OFF"
+        if ctx_pct >= 72:
+            return "COMPACT"
+    if turn_count is not None and turn_count >= 45:
+        return "COMPACT"
+    if agent_status == "working":
+        return "RUN"
+    if agent_status == "done":
+        return "STOP"
+    return "WATCH"
+
+
+def read_claude_transcript_stats(cwd):
+    """Best-effort context % and turn count from newest Claude Code jsonl for cwd."""
+    if not cwd:
+        return None, None
+    slug = cwd.replace("/", "-")
+    proj_dir = Path.home() / ".claude" / "projects" / slug
+    if not proj_dir.is_dir():
+        return None, None
+    try:
+        files = sorted(proj_dir.glob("*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True)
+        if not files:
+            return None, None
+        newest = files[0]
+        with newest.open("rb") as f:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            f.seek(max(0, size - 131072))
+            lines = f.read().decode("utf-8", errors="replace").splitlines()
+        turns = 0
+        last_tokens = None
+        for line in lines:
+            try:
+                rec = json.loads(line)
+            except ValueError:
+                continue
+            if rec.get("type") == "assistant":
+                turns += 1
+                msg = rec.get("message") or {}
+                usage = msg.get("usage") or {}
+                tok = (
+                    (usage.get("input_tokens") or 0)
+                    + (usage.get("cache_read_input_tokens") or 0)
+                    + (usage.get("cache_creation_input_tokens") or 0)
+                )
+                if tok > 0:
+                    last_tokens = tok
+        ctx_pct = min(100, int(round((last_tokens / 200000.0) * 100.0))) if last_tokens else None
+        return ctx_pct, turns or None
+    except OSError:
+        return None, None
+
+
+def run_wall(environ):
+    socket_path = resolve_socket_path(environ)
+    spaces = request(socket_path, "workspace.list", {})["workspaces"]
+    agents = request(socket_path, "agent.list", {}).get("agents", [])
+    ws_labels = {s["workspace_id"]: str(s.get("label") or s["workspace_id"]) for s in spaces}
+    rows = []
+    rank = {"blocked": 0, "working": 1, "done": 2, "idle": 3, "unknown": 4}
+    agents_sorted = sorted(agents, key=lambda a: (rank.get(a.get("agent_status"), 4), -(a.get("state_change_seq") or 0)))
+    for a in agents_sorted:
+        wid = a.get("workspace_id", "")
+        pid = a.get("pane_id", "")
+        st = a.get("agent_status", "unknown")
+        agent_name = a.get("agent") or "agent"
+        cwd = a.get("cwd") or ""
+        ctx_pct, turns = read_claude_transcript_stats(cwd) if agent_name == "claude" else (None, None)
+        call = score_agent_call(st, ctx_pct, turns)
+        ctx_str = f"{ctx_pct:3d}%" if ctx_pct is not None else "  - "
+        trn_str = f"{turns:2d}t" if turns is not None else " - "
+        rows.append(f"{pid}\t{call:<8}  {st:<7}  ctx {ctx_str}  {trn_str}  {ws_labels.get(wid, wid):<24}  ({agent_name})  {cwd}")
+    for r in rows:
+        print(r)
+    return rows
+
+
+def run_overlap(environ):
+    socket_path = resolve_socket_path(environ)
+    spaces = request(socket_path, "workspace.list", {})["workspaces"]
+    agents = request(socket_path, "agent.list", {}).get("agents", [])
+    _, overlaps = find_git_overlaps(spaces, agents=agents, ttl=0)
+    for item in overlaps:
+        owners_str = ", ".join(f"{lbl} ({wid})" for wid, lbl, _ in item["owners"])
+        first_wid = item["owners"][0][0]
+        print(f"{first_wid}\t⚠ {item['file']}  <->  {owners_str}")
+    return overlaps
+
+
+def set_note(environ, wid=None, note_text=None):
+    socket_path = resolve_socket_path(environ)
+    spaces = request(socket_path, "workspace.list", {})["workspaces"]
+    target_wid = (wid
+                  or environ.get("HERDR_WORKSPACE_ID")
+                  or environ.get("HERDR_ACTIVE_WORKSPACE_ID")
+                  or next((s["workspace_id"] for s in spaces if s.get("focused")), None))
+    ws = next((s for s in spaces if s["workspace_id"] == target_wid), None)
+    if not ws:
+        raise RuntimeError("No target workspace for sticky note")
+    label = str(ws.get("label") or target_wid).strip()
+    path = notes_file_path(environ)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    notes = load_notes(environ)
+    clean = (note_text or "").strip()
+    if clean:
+        notes[label] = clean
+        msg = f"Note saved: {label}"
+    else:
+        notes.pop(label, None)
+        notes.pop(target_wid, None)
+        msg = f"Note cleared: {label}"
+    save_json_atomic(path, notes)
+    run(environ, now=True)
+    notify(socket_path, msg, clean or None)
+    return notes
+
+
 if __name__ == "__main__":
     try:
         if "--toggle-pin" in sys.argv:
@@ -886,6 +1142,14 @@ if __name__ == "__main__":
                 sys.exit(1)
         elif "--hud" in sys.argv:
             run_hud(os.environ)
+        elif "--wall" in sys.argv:
+            run_wall(os.environ)
+        elif "--overlap" in sys.argv:
+            run_overlap(os.environ)
+        elif "--set-note" in sys.argv:
+            idx = sys.argv.index("--set-note")
+            val = sys.argv[idx + 1] if idx + 1 < len(sys.argv) else ""
+            set_note(os.environ, note_text=val)
         else:
             run(os.environ, now="--now" in sys.argv or "--sweep" in sys.argv)
     except (OSError, ValueError, KeyError, RuntimeError) as error:

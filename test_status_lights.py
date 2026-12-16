@@ -437,6 +437,35 @@ class PinnedTopTest(Harness):
         self.assertIn("CORE 87% B+ │ SUB +40%", hud)
         self.assertLessEqual(len(hud), status_lights.MAX_HUD_CHARS)
 
+    def test_git_overlap_signal_and_sticky_notes_publish_tokens(self):
+        self.write_pins({"pinned": []})
+        self.populate([("ws_1", "working"), ("ws_2", "idle")])
+        self.spaces[0]["cwd"] = "/tmp/repo-wt1"
+        self.spaces[1]["cwd"] = "/tmp/repo-wt2"
+
+        def fake_dirty(cwd):
+            if cwd == "/tmp/repo-wt1":
+                return "/tmp/repo/.git", {"src/auth.ts", "README.md"}
+            if cwd == "/tmp/repo-wt2":
+                return "/tmp/repo/.git", {"src/auth.ts"}
+            return None, set()
+
+        with patch.object(status_lights, "read_git_dirty_files", side_effect=fake_dirty):
+            status_lights.set_note(dict(self.env, HERDR_WORKSPACE_ID="ws_1"), wid="ws_1", note_text="ship auth fix")
+            tokens = {s["workspace_id"]: s.get("tokens", {}) for s in self.spaces}
+            self.assertEqual(tokens["ws_1"].get("conflict"), "⚠1")
+            self.assertEqual(tokens["ws_2"].get("conflict"), "⚠1")
+            self.assertEqual(tokens["ws_1"].get("note"), "✎ ship auth fix")
+            self.assertNotIn("note", tokens["ws_2"])
+
+    def test_agent_wall_call_scoring(self):
+        self.assertEqual(status_lights.score_agent_call("working", 20, 5), "RUN")
+        self.assertEqual(status_lights.score_agent_call("working", 78, 12), "COMPACT")
+        self.assertEqual(status_lights.score_agent_call("working", 92, 30), "HAND OFF")
+        self.assertEqual(status_lights.score_agent_call("blocked", 40, 8), "WATCH")
+        self.assertEqual(status_lights.score_agent_call("blocked", 85, 25), "HAND OFF")
+        self.assertEqual(status_lights.score_agent_call("done", 30, 6), "STOP")
+
     def test_pin_break_moves_and_is_idempotent(self):
         self.write_pins({"pinned": ["PinA", "PinB"], "break_text": "===="})
         self.populate([("PinA", "idle"), ("PinB", "unknown"), ("other", "working")])
