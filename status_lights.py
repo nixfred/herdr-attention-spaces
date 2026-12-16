@@ -725,7 +725,77 @@ def check_and_notify_stale_client(socket_path, state_dir, proc_root="/proc", bin
     return True
 
 
-def format_hud(spaces, viewer_status=None, viewer_badge=DEFAULT_VIEWER_BADGE, stale_client=False):
+def read_subscription_pace(
+    now_s=None,
+    statusline_path=None,
+    shepr_samples_path=None,
+):
+    """Return compact weekly subscription % ahead/behind string (e.g. 'SUB +56%'), or None."""
+    now_val = time.time() if now_s is None else float(now_s)
+    sl_path = Path(statusline_path) if statusline_path else (Path.home() / ".claude" / "MEMORY" / "State" / "statusline-input.json")
+    sp_path = Path(shepr_samples_path) if shepr_samples_path else (Path.home() / ".local" / "state" / "shepr" / "usage-samples.jsonl")
+
+    candidates = []  # (source_ts_s, used_frac, resets_s)
+    if sl_path.is_file():
+        try:
+            data = json.loads(sl_path.read_text(encoding="utf-8"))
+            seven = (data.get("rate_limits") or {}).get("seven_day") or {}
+            used_pct = seven.get("used_percentage")
+            resets_at = seven.get("resets_at")
+            if isinstance(used_pct, (int, float)) and isinstance(resets_at, (int, float)) and resets_at > now_val:
+                candidates.append((sl_path.stat().st_mtime, float(used_pct) / 100.0, float(resets_at)))
+        except (OSError, ValueError, TypeError):
+            pass
+
+    if sp_path.is_file():
+        try:
+            # Read tail of jsonl efficiently without loading huge history
+            with sp_path.open("rb") as f:
+                f.seek(0, os.SEEK_END)
+                size = f.tell()
+                f.seek(max(0, size - 65536))
+                tail_lines = f.read().decode("utf-8", errors="replace").splitlines()
+            latest = None
+            for line in tail_lines:
+                if '"claude|Weekly (7-day)"' not in line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except ValueError:
+                    continue
+                if rec.get("key") != "claude|Weekly (7-day)":
+                    continue
+                ts_ms = rec.get("ts")
+                pct = rec.get("pct")
+                resets_ms = rec.get("resets")
+                if (
+                    isinstance(ts_ms, (int, float))
+                    and isinstance(pct, (int, float))
+                    and isinstance(resets_ms, (int, float))
+                    and (resets_ms / 1000.0) > now_val
+                ):
+                    if latest is None or ts_ms > latest[0]:
+                        latest = (ts_ms / 1000.0, float(pct), resets_ms / 1000.0)
+            if latest is not None:
+                candidates.append(latest)
+        except OSError:
+            pass
+
+    if not candidates:
+        return None
+    _, used_frac, resets_s = max(candidates, key=lambda c: c[0])
+    week_s = 604800.0
+    elapsed_s = max(0.0, min(week_s, week_s - (resets_s - now_val)))
+    elapsed_frac = elapsed_s / week_s
+    bank_pct = int(round((elapsed_frac - used_frac) * 100.0))
+    if bank_pct > 0:
+        return f"SUB +{bank_pct}%"
+    if bank_pct < 0:
+        return f"SUB {bank_pct}%"
+    return "SUB 0%"
+
+
+def format_hud(spaces, viewer_status=None, viewer_badge=DEFAULT_VIEWER_BADGE, stale_client=False, sub_pace=None):
     counts = {"blocked": 0, "done": 0, "working": 0}
     for space in spaces:
         st = space.get("agent_status")
@@ -772,6 +842,9 @@ def format_hud(spaces, viewer_status=None, viewer_badge=DEFAULT_VIEWER_BADGE, st
                 tag += f" {grade}"
             segments.append(tag)
 
+    if sub_pace:
+        segments.append(sub_pace)
+
     text = " │ ".join(segments)
     if len(text) > MAX_HUD_CHARS:
         text = text[:MAX_HUD_CHARS - 1] + "…"
@@ -792,7 +865,14 @@ def run_hud(environ):
         except (OSError, ValueError, RuntimeError):
             pass
     stale_client = check_and_notify_stale_client(socket_path, state_dir)
-    out = format_hud(spaces, viewer_status, viewer_badge=cfg["viewer_badge"], stale_client=stale_client)
+    sub_pace = read_subscription_pace()
+    out = format_hud(
+        spaces,
+        viewer_status,
+        viewer_badge=cfg["viewer_badge"],
+        stale_client=stale_client,
+        sub_pace=sub_pace,
+    )
     print(out, flush=True)
     return out
 

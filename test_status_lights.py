@@ -406,6 +406,37 @@ class PinnedTopTest(Harness):
         hud = status_lights.format_hud([{"agent_status": "working"}], stale_client=True)
         self.assertIn("↻CLI", hud)
 
+    def test_subscription_pace_ahead_behind_and_hud_segment(self):
+        sl_file = Path(self.tmp.name) / "statusline-input.json"
+        sp_file = Path(self.tmp.name) / "usage-samples.jsonl"
+        now_s = 1000000.0
+        # Window resets in 302400s (halfway through 604800s week = 50% elapsed).
+        # Used = 10% -> +40% ahead/banked.
+        sl_file.write_text(json.dumps({
+            "rate_limits": {"seven_day": {"used_percentage": 10, "resets_at": now_s + 302400}}
+        }), encoding="utf-8")
+        self.assertEqual(
+            status_lights.read_subscription_pace(now_s=now_s, statusline_path=sl_file, shepr_samples_path=sp_file),
+            "SUB +40%",
+        )
+
+        # Used = 75% at 50% elapsed -> -25% behind.
+        sl_file.write_text(json.dumps({
+            "rate_limits": {"seven_day": {"used_percentage": 75, "resets_at": now_s + 302400}}
+        }), encoding="utf-8")
+        self.assertEqual(
+            status_lights.read_subscription_pace(now_s=now_s, statusline_path=sl_file, shepr_samples_path=sp_file),
+            "SUB -25%",
+        )
+
+        hud = status_lights.format_hud(
+            [{"agent_status": "done"}],
+            {"relay_connected": True, "active": True, "core_pulse": {"score": 87, "grade": "B+"}},
+            sub_pace="SUB +40%",
+        )
+        self.assertIn("CORE 87% B+ │ SUB +40%", hud)
+        self.assertLessEqual(len(hud), status_lights.MAX_HUD_CHARS)
+
     def test_pin_break_moves_and_is_idempotent(self):
         self.write_pins({"pinned": ["PinA", "PinB"], "break_text": "===="})
         self.populate([("PinA", "idle"), ("PinB", "unknown"), ("other", "working")])
