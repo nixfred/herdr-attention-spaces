@@ -14,6 +14,7 @@ looking at a finished project turns teal to hollow and drops it below green.
 test_status_lights.LockedContractTest pins every rule above.
 """
 
+from datetime import datetime, timezone
 import fcntl
 import hashlib
 import json
@@ -858,74 +859,130 @@ def check_and_notify_stale_client(socket_path, state_dir, proc_root="/proc", bin
     return True
 
 
-def read_subscription_pace(
-    now_s=None,
-    statusline_path=None,
-    shepr_samples_path=None,
-):
-    """Return compact weekly subscription % ahead/behind string (e.g. 'SUB +56%'), or None."""
-    now_val = time.time() if now_s is None else float(now_s)
-    sl_path = Path(statusline_path) if statusline_path else (Path.home() / ".claude" / "MEMORY" / "State" / "statusline-input.json")
-    sp_path = Path(shepr_samples_path) if shepr_samples_path else (Path.home() / ".local" / "state" / "shepr" / "usage-samples.jsonl")
+WEEK_SECONDS = 7 * 86400
+PROVIDERS = ("Codex", "Grok", "Claude")
 
-    candidates = []  # (source_ts_s, used_frac, resets_s)
-    if sl_path.is_file():
+
+def _seconds(value):
+    """Decode provider timestamps. Shepr's millisecond fields are handled separately."""
+    if isinstance(value, str):
         try:
-            data = json.loads(sl_path.read_text(encoding="utf-8"))
-            seven = (data.get("rate_limits") or {}).get("seven_day") or {}
-            used_pct = seven.get("used_percentage")
-            resets_at = seven.get("resets_at")
-            if isinstance(used_pct, (int, float)) and isinstance(resets_at, (int, float)) and resets_at > now_val:
-                candidates.append((sl_path.stat().st_mtime, float(used_pct) / 100.0, float(resets_at)))
-        except (OSError, ValueError, TypeError):
-            pass
+            return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+        except (OSError, ValueError, OverflowError):
+            return None
+    if type(value) in (int, float):
+        return value
+    return None
 
-    if sp_path.is_file():
+
+def _tail_records(path, marker, limit):
+    """Skip unrelated history, torn writes and incomplete first records."""
+    try:
+        with path.open("rb") as stream:
+            stream.seek(0, os.SEEK_END)
+            stream.seek(max(0, stream.tell() - limit))
+            lines = stream.read(limit).splitlines()
+    except OSError:
+        return
+    for line in reversed(lines):
+        if marker not in line:
+            continue
         try:
-            # Read tail of jsonl efficiently without loading huge history
-            with sp_path.open("rb") as f:
-                f.seek(0, os.SEEK_END)
-                size = f.tell()
-                f.seek(max(0, size - 65536))
-                tail_lines = f.read().decode("utf-8", errors="replace").splitlines()
-            latest = None
-            for line in tail_lines:
-                if '"claude|Weekly (7-day)"' not in line:
-                    continue
-                try:
-                    rec = json.loads(line)
-                except ValueError:
-                    continue
-                if rec.get("key") != "claude|Weekly (7-day)":
-                    continue
-                ts_ms = rec.get("ts")
-                pct = rec.get("pct")
-                resets_ms = rec.get("resets")
-                if (
-                    isinstance(ts_ms, (int, float))
-                    and isinstance(pct, (int, float))
-                    and isinstance(resets_ms, (int, float))
-                    and (resets_ms / 1000.0) > now_val
-                ):
-                    if latest is None or ts_ms > latest[0]:
-                        latest = (ts_ms / 1000.0, float(pct), resets_ms / 1000.0)
-            if latest is not None:
-                candidates.append(latest)
-        except OSError:
-            pass
+            record = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        if isinstance(record, dict):
+            yield record
 
-    if not candidates:
-        return None
-    _, used_frac, resets_s = max(candidates, key=lambda c: c[0])
-    week_s = 604800.0
-    elapsed_s = max(0.0, min(week_s, week_s - (resets_s - now_val)))
-    elapsed_frac = elapsed_s / week_s
-    bank_pct = int(round((elapsed_frac - used_frac) * 100.0))
-    if bank_pct > 0:
-        return f"SUB +{bank_pct}%"
-    if bank_pct < 0:
-        return f"SUB {bank_pct}%"
-    return "SUB 0%"
+
+def _codex_rollouts(root, now):
+    # An older session can still be the one getting new messages.
+    recent = []
+    for offset in range(8):
+        day = datetime.fromtimestamp(now - offset * 86400, timezone.utc)
+        for path in (root / day.strftime("%Y/%m/%d")).glob("rollout-*.jsonl"):
+            try:
+                recent.append((path.stat().st_mtime, path))
+            except OSError:
+                continue
+    return [path for _, path in sorted(recent, reverse=True)[:12]]
+
+
+def read_subscription_pace(now_s=None, home=None):
+    """Weekly time elapsed minus quota used, in percentage points per provider."""
+    now = time.time() if now_s is None else now_s
+    home = Path.home() if home is None else Path(home)
+    latest = {}
+
+    def record(name, timestamp, used, reset, scale=1):
+        if not all(type(v) in (float, int) for v in (timestamp, used, reset)):
+            return False
+        if not (0 <= used <= scale and now < reset <= now + WEEK_SECONDS
+                and reset - WEEK_SECONDS <= timestamp <= now + 60):
+            return False
+        if name not in latest or timestamp > latest[name][0]:
+            latest[name] = (timestamp, used / scale, reset)
+        return True
+
+    samples = home / ".local/state/shepr/usage-samples.jsonl"
+    keys = {name.lower() + "|Weekly (7-day)": name for name in PROVIDERS}
+    for row in _tail_records(samples, b"|Weekly (7-day)", 131072):
+        key = row.get("key")
+        if not isinstance(key, str) or key not in keys:
+            continue
+        ts, reset = row.get("ts"), row.get("resets")
+        if all(type(v) in (int, float) and 0 < v < 1e15 for v in (ts, reset)):
+            record(keys[key], ts / 1000, row.get("pct"), reset / 1000)
+
+    status = home / ".claude/MEMORY/State/statusline-input.json"
+    try:
+        weekly = json.loads(status.read_bytes())["rate_limits"]["seven_day"]
+        record("Claude", status.stat().st_mtime, weekly["used_percentage"],
+               _seconds(weekly["resets_at"]), 100)
+    except (OSError, ValueError, KeyError, TypeError, RecursionError):
+        pass
+
+    for path in _codex_rollouts(home / ".codex/sessions", now):
+        for row in _tail_records(path, b'"token_count"', 262144):
+            payload = row.get("payload")
+            if not isinstance(payload, dict) or payload.get("type") != "token_count":
+                continue
+            limits = payload.get("rate_limits")
+            if not isinstance(limits, dict) or limits.get("limit_id") not in (None, "codex"):
+                continue
+            windows = (limits.get("primary"), limits.get("secondary"))
+            if any(record("Codex", _seconds(row.get("timestamp")), window.get("used_percent"),
+                          _seconds(window.get("resets_at")), 100)
+                   for window in windows
+                   if isinstance(window, dict) and window.get("window_minutes") == 10080):
+                break
+
+    log = home / ".grok/logs/unified.jsonl"
+    for row in _tail_records(log, b"billing: fetched credits config", 2_000_000):
+        if row.get("msg") != "billing: fetched credits config":
+            continue
+        try:
+            cfg = row["ctx"]["config"]
+            period = cfg.get("currentPeriod") or {}
+            kind = str(period.get("type") or "").upper()
+            if kind and "WEEK" not in kind:
+                continue
+            reset = _seconds(period.get("end") or cfg.get("billingPeriodEnd"))
+            if record("Grok", _seconds(row.get("ts")), cfg.get("creditUsagePercent"), reset, 100):
+                break
+        except (KeyError, TypeError, AttributeError):
+            continue
+
+    def label(name):
+        if name not in latest:
+            return name + " ?"
+        timestamp, fraction, reset = latest[name]
+        pace = round((1 - (reset - now) / WEEK_SECONDS - fraction) * 100)
+        prefix = "~" if now - timestamp > 86400 else ""
+        signed = f"{pace:+d}" if pace else "0"
+        return f"{name} {prefix}{signed}%"
+
+    return "SUB " + " · ".join(label(name) for name in PROVIDERS)
 
 
 def format_hud(spaces, viewer_status=None, viewer_badge=DEFAULT_VIEWER_BADGE, stale_client=False, sub_pace=None):
@@ -975,10 +1032,24 @@ def format_hud(spaces, viewer_status=None, viewer_badge=DEFAULT_VIEWER_BADGE, st
                 tag += f" {grade}"
             segments.append(tag)
 
-    if sub_pace:
-        segments.append(sub_pace)
-
     text = " │ ".join(segments)
+    if sub_pace:
+        # Herdr clips a command at 80 characters. Reserve the provider names
+        # and numbers first, even with an active project or three busy counts.
+        if len(text) + 3 + len(sub_pace) > MAX_HUD_CHARS:
+            sub_pace = sub_pace.replace(" · ", " ")
+        space = MAX_HUD_CHARS - len(sub_pace) - 3
+        if len(text) > space and len(segments) > 1:
+            for i, part in enumerate(segments):
+                if part.startswith(viewer_badge + " "):
+                    segments[i] = viewer_badge
+                    break
+            text = " │ ".join(segments)
+        if len(text) > space:
+            text = " ".join(segments)
+        if len(text) > space:
+            text = text[:space - 1].rstrip() + "…"
+        text += " │ " + sub_pace
     if len(text) > MAX_HUD_CHARS:
         text = text[:MAX_HUD_CHARS - 1] + "…"
     return text

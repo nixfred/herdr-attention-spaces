@@ -1,4 +1,6 @@
+from datetime import datetime, timezone
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -406,37 +408,6 @@ class PinnedTopTest(Harness):
         hud = status_lights.format_hud([{"agent_status": "working"}], stale_client=True)
         self.assertIn("↻CLI", hud)
 
-    def test_subscription_pace_ahead_behind_and_hud_segment(self):
-        sl_file = Path(self.tmp.name) / "statusline-input.json"
-        sp_file = Path(self.tmp.name) / "usage-samples.jsonl"
-        now_s = 1000000.0
-        # Window resets in 302400s (halfway through 604800s week = 50% elapsed).
-        # Used = 10% -> +40% ahead/banked.
-        sl_file.write_text(json.dumps({
-            "rate_limits": {"seven_day": {"used_percentage": 10, "resets_at": now_s + 302400}}
-        }), encoding="utf-8")
-        self.assertEqual(
-            status_lights.read_subscription_pace(now_s=now_s, statusline_path=sl_file, shepr_samples_path=sp_file),
-            "SUB +40%",
-        )
-
-        # Used = 75% at 50% elapsed -> -25% behind.
-        sl_file.write_text(json.dumps({
-            "rate_limits": {"seven_day": {"used_percentage": 75, "resets_at": now_s + 302400}}
-        }), encoding="utf-8")
-        self.assertEqual(
-            status_lights.read_subscription_pace(now_s=now_s, statusline_path=sl_file, shepr_samples_path=sp_file),
-            "SUB -25%",
-        )
-
-        hud = status_lights.format_hud(
-            [{"agent_status": "done"}],
-            {"relay_connected": True, "active": True, "core_pulse": {"score": 87, "grade": "B+"}},
-            sub_pace="SUB +40%",
-        )
-        self.assertIn("CORE 87% B+ │ SUB +40%", hud)
-        self.assertLessEqual(len(hud), status_lights.MAX_HUD_CHARS)
-
     def test_git_overlap_signal_and_sticky_notes_publish_tokens(self):
         self.write_pins({"pinned": []})
         self.populate([("ws_1", "working"), ("ws_2", "idle")])
@@ -576,6 +547,105 @@ class PinnedTopTest(Harness):
         tokens = {s["workspace_id"]: s.get("tokens", {}) for s in self.spaces}
         self.assertEqual(tokens["WorkB"].get("car"), "CAR")
         self.assertEqual(self.notifications[-1]["title"], "Sent to CAR: WorkB")
+
+class SubscriptionPaceTest(unittest.TestCase):
+    now = 1_800_000_000
+    reset = now + 302400  # halfway through a seven-day window
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name)
+        day = datetime.fromtimestamp(self.now, timezone.utc).strftime("%Y/%m/%d")
+        self.rollouts = self.home / ".codex/sessions" / day
+        self.log = self.home / ".grok/logs/unified.jsonl"
+        self.status = self.home / ".claude/MEMORY/State/statusline-input.json"
+        self.samples = self.home / ".local/state/shepr/usage-samples.jsonl"
+
+    def write(self, path, *rows):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+        os.utime(path, (self.now, self.now))
+
+    def pace(self):
+        return status_lights.read_subscription_pace(now_s=self.now, home=self.home)
+
+    def sample(self, provider, used, age=0, reset=None):
+        return {"key": provider + "|Weekly (7-day)", "pct": used,
+                "ts": (self.now - age) * 1000, "resets": (reset or self.reset) * 1000}
+
+    def codex(self, used, slot="primary", age=0, limit_id="codex"):
+        timestamp = datetime.fromtimestamp(self.now - age, timezone.utc).isoformat()
+        limits = {"limit_id": limit_id, "primary": {"window_minutes": 300, "used_percent": 99,
+                   "resets_at": self.now + 600}, slot: {"used_percent": used,
+                   "window_minutes": 10080, "resets_at": self.reset}}
+        return {"timestamp": timestamp, "payload": {"type": "token_count", "rate_limits": limits}}
+
+    def grok(self, used, kind="WEEKLY"):
+        end = datetime.fromtimestamp(self.reset, timezone.utc).isoformat().replace("+00:00", "Z")
+        return {"msg": "billing: fetched credits config", "ts": self.now,
+                "ctx": {"config": {"creditUsagePercent": used,
+                        "currentPeriod": {"type": kind, "end": end}}}}
+
+    def test_each_provider_uses_its_own_weekly_pace(self):
+        self.write(self.rollouts / "rollout-one.jsonl", self.codex(10, "secondary"))
+        self.write(self.log, self.grok(75))
+        self.write(self.status, {"rate_limits": {"seven_day": {
+            "used_percentage": 50, "resets_at": self.reset}}})
+        self.assertEqual(self.pace(), "SUB Codex +40% · Grok -25% · Claude 0%")
+
+    def test_codex_weekly_in_primary_across_sessions(self):
+        self.write(self.rollouts / "rollout-a.jsonl", self.codex(10), self.codex(99, limit_id="other"))
+        self.write(self.rollouts / "rollout-z.jsonl", self.codex(90, age=60))
+        self.assertEqual(self.pace(), "SUB Codex +40% · Grok ? · Claude ?")
+
+    def test_latest_measurement_per_provider_not_file_order(self):
+        self.write(self.samples, self.sample("codex", .60), self.sample("grok", .05, age=60),
+                   self.sample("claude", .75), self.sample("claude", .10, age=120))
+        self.write(self.rollouts / "rollout-one.jsonl", self.codex(2, age=10))
+        self.write(self.log, self.grok(0))
+        self.assertEqual(self.pace(), "SUB Codex -10% · Grok +50% · Claude -25%")
+
+    def test_incomplete_newer_entries_preserve_valid_numbers(self):
+        self.write(self.rollouts / "rollout-one.jsonl", self.codex(58), self.codex(None))
+        self.write(self.log, self.grok(13), self.grok("unknown"))
+        self.write(self.samples, self.sample("grok", .50, age=3600),
+                   self.sample("claude", .50, age=3600))
+        self.write(self.status, {"rate_limits": {"seven_day": {
+            "used_percentage": 75, "resets_at": self.reset}}})
+        self.assertEqual(self.pace(), "SUB Codex -8% · Grok +37% · Claude -25%")
+
+    def test_old_snapshots_marked_and_expired_windows_skipped(self):
+        self.write(self.samples, self.sample("codex", .05, age=90000),
+                   self.sample("grok", .27, reset=self.now),
+                   self.sample("claude", .80, age=90000))
+        self.write(self.log, self.grok(75, "MONTHLY"))
+        self.assertEqual(self.pace(), "SUB Codex ~+45% · Grok ? · Claude ~-30%")
+
+    def test_missing_invalid_or_partial_never_looks_like_zero(self):
+        empty = "SUB Codex ? · Grok ? · Claude ?"
+        self.assertEqual(self.pace(), empty)
+        self.write(self.status, {"rate_limits": None})
+        self.write(self.samples, None, self.sample("claude", float("nan")), self.sample("grok", False))
+        self.write(self.log, self.grok(None))
+        self.write(self.rollouts / "rollout-one.jsonl", self.codex(-3), self.codex(101))
+        with self.log.open("a") as stream:
+            stream.write('{"msg":"billing: fetched credits config",')
+        self.assertEqual(self.pace(), empty)
+
+    def test_long_project_and_counts_preserve_all_providers(self):
+        self.write(self.samples, *(self.sample(name, 1, age=90000)
+                                  for name in ("codex", "grok", "claude")))
+        hud = status_lights.format_hud(
+            [{"agent_status": state} for state in ("working", "blocked", "done")] * 12,
+            {"car_online": True, "active_label": "Long active workspace",
+             "core_pulse": {"score": 87, "grade": "B+"}},
+            stale_client=True, sub_pace=self.pace())
+        for token in ("×12", "✓12", "◐12", "↻CLI", "CAR", "CORE 87%", "Codex ~-50%",
+                      "Grok ~-50%", "Claude ~-50%"):
+            self.assertIn(token, hud)
+        self.assertLessEqual(len(hud), status_lights.MAX_HUD_CHARS)
+
 
 if __name__ == "__main__":
     unittest.main()

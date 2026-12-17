@@ -65,4 +65,16 @@ plugin sets a `$pin_break` metadata token on the last matched pinned workspace
 so `[ui.sidebar.spaces]` in `config.toml` can render a divider row directly
 below the pinned block without adding a dummy workspace.
 
-Validation: `python3 -m unittest test_status_lights -v` (24 tests).
+## Weekly subscription pace
+
+The `--hud` command shows Codex, Grok and Claude separately in the tab bar.
+Each figure is the percentage of that provider's week elapsed minus the
+percentage of quota used. Halfway through a week, using 40% gives `+10%`
+and using 60% gives `-10%`. Each provider has its own reset time.
+
+The command reads local Codex session limits, Grok billing snapshots, Claude
+status line data and optional Shepr samples. The newest valid weekly reading
+wins for each provider. A `~` marks a reading over 24 hours old. A `?` means
+no valid reading for the current week. The HUD makes no provider API calls.
+
+Run `python3 -m unittest discover` to check the plugin.
