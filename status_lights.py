@@ -34,6 +34,8 @@ PIN_SOURCE = "status-lights"
 PIN_BREAK_TOKEN = "pin_break"
 PIN_TOKEN = "pin"
 ACTION_TOKEN = "action_icon"
+TITLE_TOKEN = "project_title"
+MAX_METADATA_CHARS = 80
 # Every icon occupies two terminal cells, including the quiet pause and shell prompt.
 ACTION_ICONS = {"blocked": "🆘", "done": "✅", "working": "⏳", "idle": "▍▍", "unknown": ">_"}
 VIEWER_TOKEN = "car"
@@ -489,14 +491,30 @@ def find_git_overlaps(spaces, agents=(), state_dir=None, key=None, now_ts=None, 
     return badges_by_wid, overlaps
 
 
+def project_title(icon, label):
+    """Use Herdr's two-cell detail indent for the icon, without a token separator."""
+    prefix = {">_": "› ", "▍▍": "‖ "}.get(icon, icon)
+    name = " ".join(label.replace(".", " ").replace("·", " ").split())
+    # Match Herdr's metadata normalization so a long title settles in one update.
+    title = prefix + ("".join(c for c in name if c.isprintable()) or "Untitled")
+    return title[:MAX_METADATA_CHARS].rstrip()
+
+
 def sync_action_icons(socket_path, spaces, agents):
     """Keep a viewed finish visible without promoting it to unseen Done."""
+    labels = {s["workspace_id"]: s.get("label") or s["workspace_id"] for s in spaces}
+
     def publish(kind, row, icon):
         key = kind + "_id"
-        if not row.get(key) or (row.get("tokens") or {}).get(ACTION_TOKEN) == icon:
+        if not row.get(key):
+            return False
+        wid = row["workspace_id"]
+        title = project_title(icon, labels.get(wid, wid))
+        tokens = row.get("tokens") or {}
+        if tokens.get(ACTION_TOKEN) == icon and tokens.get(TITLE_TOKEN) == title:
             return False
         request(socket_path, kind + ".report_metadata", {
-            key: row[key], "source": PIN_SOURCE, "tokens": {ACTION_TOKEN: icon},
+            key: row[key], "source": PIN_SOURCE, "tokens": {ACTION_TOKEN: icon, TITLE_TOKEN: title},
         })
         return True
 

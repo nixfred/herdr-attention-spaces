@@ -250,6 +250,36 @@ class ActionIconTest(Harness):
     def icons(self):
         return {s["workspace_id"]: s["tokens"]["action_icon"] for s in self.spaces}
 
+    def test_project_titles_follow_renames_without_changing_labels_or_pins(self):
+        self.populate([("project", "idle", 4)])
+        space = self.spaces[0]
+        space["label"] = "Zulu"
+        self.event()
+        self.assertEqual(space["tokens"]["project_title"], "✅Zulu")
+        space["label"] = "My..app · Web-v2"
+        self.event(name="workspace.renamed")
+        self.assertEqual(space["label"], "My..app · Web-v2")
+        self.assertIn("My..app · Web-v2", status_lights.load_config(self.env)["pinned"])
+        self.assertEqual(space["tokens"]["pin"], "1")
+        for row in (space, self.agents[0]):
+            self.assertEqual(row["tokens"]["project_title"], "✅My app Web-v2")
+
+    def test_project_titles_share_a_two_column_icon_prefix(self):
+        for state, prefix in (("working", "⏳"), ("blocked", "🆘"), ("done", "✅"),
+                              ("idle", "‖ "), ("unknown", "› ")):
+            icon = status_lights.ACTION_ICONS[state]
+            self.assertEqual(status_lights.project_title(icon, "Repo.UI"), prefix + "Repo UI")
+
+    def test_long_titles_respect_metadata_limit_and_do_not_repeat(self):
+        self.populate([("project", "working")])
+        self.spaces[0]["label"] = "x" * 79 + ".service"
+        self.event()
+        self.assertEqual(self.spaces[0]["tokens"]["project_title"], "⏳" + "x" * 79)
+        self.metadata_calls.clear()
+        self.pane_calls.clear()
+        self.assertFalse(self.event())
+        self.assertEqual(self.metadata_calls + self.pane_calls, [])
+
     def test_both_lists_keep_the_check_after_viewing_then_clear_on_new_work(self):
         self.populate([("project", "working"), ("other", "working")])
         self.event()
@@ -283,10 +313,12 @@ class ActionIconTest(Harness):
         self.event()
         self.assertEqual(self.icons()["pair"], "🆘")
         self.assertEqual([a["tokens"]["action_icon"] for a in self.agents], ["🆘", "✅"])
+        self.assertEqual([a["tokens"]["project_title"] for a in self.agents], ["🆘pair", "✅pair"])
         self.spaces[0]["agent_status"] = self.agents[0]["agent_status"] = "working"
         self.event()
         self.assertEqual(self.icons()["pair"], "⏳")
         self.assertEqual([a["tokens"]["action_icon"] for a in self.agents], ["⏳", "✅"])
+        self.assertEqual(self.spaces[0]["tokens"]["project_title"], "⏳pair")
 
     def test_hidden_pins_stay_protected_and_repeat_updates_are_noops(self):
         self.populate([("help", "blocked"), ("Zulu", "idle", 3), ("Alpha", "unknown")])

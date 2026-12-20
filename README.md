@@ -66,24 +66,33 @@ below the pinned block without adding a dummy workspace.
 
 ## Large sidebar icons
 
-Set `"action_icons": true` in the plugin's `pinned.json` and use
-`$action_icon` in place of `state_icon` in both sidebar layouts. Keep
-`$pin_break` to separate pinned projects. Leave `$pin` out of the rows
-to hide stars while retaining the pin metadata for other tools.
+Set `"action_icons": true` in the plugin's `pinned.json`. Use
+`$project_title` on its own line for a bold title with a two-column
+status icon. Branches line up with the project name. Periods and middle
+dots appear as spaces in this view. Workspace names and pins stay intact.
+Keep `$pin_break` to separate pinned projects. Leave `$pin` out of the
+rows to hide stars while retaining the pin metadata for other tools.
 
 ```toml
 [ui.sidebar.spaces]
-rows = [["$action_icon", "workspace"], ["$pin_break"]]
+rows = [
+  [{ token = "$project_title", bold = true, dim = false }],
+  [{ token = "branch", fg = "#8593ab", bold = false }, "git_status"],
+  ["$pin_break"],
+]
 
 [ui.sidebar.agents]
-rows = [["$action_icon", "workspace", "agent"]]
+rows = [[{ token = "$project_title", bold = true, dim = false }], ["agent", "tab"]]
 ```
 
 🆘 means the agent needs input, ✅ means it finished, and ⏳ means
 it's working. A pause mark indicates an idle agent with no completion.
-`>_` means Herdr has no known agent status. A viewed completion keeps
+`›` means Herdr has no known agent status. A viewed completion keeps
 its check only while its completion sequence matches the current state.
-The optional `--hud` counts only unseen finishes and refreshes missed icons.
+The optional `--hud` counts only unseen finishes and refreshes missed
+icons and titles. Enable the plugin on each server before switching to
+this layout. To keep Herdr's native labels, use `["$action_icon", "workspace"]`
+instead of the title row.
 
 ## Weekly subscription pace
 
