@@ -20,6 +20,7 @@ class Harness(unittest.TestCase):
         self.agents = []
         self.moves = []
         self.metadata_calls = []
+        self.pane_calls = []
         self.notifications = []
         self.focus = "pulse"
         self.mock = patch.object(status_lights, "request", self.request)
@@ -54,6 +55,11 @@ class Harness(unittest.TestCase):
             return {"workspaces": list(self.spaces)}
         if method == "agent.list":
             return {"agents": list(self.agents)}
+        if method == "pane.report_metadata":
+            self.pane_calls.append(params)
+            agent = next(a for a in self.agents if a["pane_id"] == params["pane_id"])
+            agent.setdefault("tokens", {}).update(params["tokens"])
+            return {}
         if method == "workspace.report_metadata":
             self.metadata_calls.append(params)
             for space in self.spaces:
@@ -86,6 +92,12 @@ class Harness(unittest.TestCase):
 
 
 class StatusLightsTest(Harness):
+    def test_action_icons_require_opt_in(self):
+        self.populate([("alert", "blocked"), ("new", "done", 11), ("busy", "working")])
+        self.event()
+        self.assertEqual(self.pane_calls + self.metadata_calls, [])
+        self.assertEqual(status_lights.format_hud(self.spaces), "×1 ✓1 ◐1")
+
     def test_working_projects_above_viewed_idle_projects(self):
         # Fred's 2026-09-19 screenshot: yellow VM-control and Pulse-merge sat
         # below five idle agents. Reported wrong then and again 2026-10-08.
@@ -226,6 +238,93 @@ class LockedContractTest(Harness):
         self.populate([("w2", "working"), ("u1", "unknown"), ("w1", "working"), ("u2", "unknown")])
         status_lights.run(self.env, now=True)
         self.assertEqual(self.ids(), ["w2", "w1", "u1", "u2"])
+
+
+class ActionIconTest(Harness):
+    def setUp(self):
+        super().setUp()
+        (Path(self.tmp.name) / "pinned.json").write_text(json.dumps({
+            "action_icons": True, "pinned": ["Zulu", "Alpha"], "pin_marker": "1",
+        }))
+
+    def icons(self):
+        return {s["workspace_id"]: s["tokens"]["action_icon"] for s in self.spaces}
+
+    def test_both_lists_keep_the_check_after_viewing_then_clear_on_new_work(self):
+        self.populate([("project", "working"), ("other", "working")])
+        self.event()
+        self.assertEqual(self.icons()["project"], "⏳")
+        self.finish("project", 42)
+        self.event(status="idle")
+        self.assertEqual(self.icons()["project"], "✅")
+        self.assertEqual(self.agents[0]["tokens"]["action_icon"], "✅")
+        self.spaces[0]["agent_status"] = "idle"
+        self.event(name="workspace.focused")
+        self.assertEqual(self.ids(), ["other", "project"])
+        self.assertEqual(self.icons()["project"], "✅")
+        self.assertEqual(self.agents[0]["tokens"]["action_icon"], "✅")
+        for status, icon in (("working", "⏳"), ("blocked", "🆘"), ("idle", "▍▍")):
+            next(s for s in self.spaces if s["workspace_id"] == "project")["agent_status"] = status
+            self.agents[0].update(agent_status=status, state_change_seq=43)
+            self.event(status=status)
+            self.assertEqual(self.icons()["project"], icon)
+            self.assertEqual(self.agents[0]["tokens"]["action_icon"], icon)
+
+    def test_idle_without_completion_and_shell_do_not_show_done(self):
+        self.populate([("fresh", "idle"), ("shell", "unknown"), ("done", "done", 7)])
+        self.event()
+        self.assertEqual(self.icons(), {"done": "✅", "fresh": "▍▍", "shell": ">_"})
+        self.assertEqual(self.agents[0]["tokens"]["action_icon"], "▍▍")
+
+    def test_help_and_progress_win_over_a_finished_sibling(self):
+        self.populate([("pair", "blocked", 22)])
+        self.agents.append({"workspace_id": "pair", "pane_id": "pair:p2", "agent_status": "idle",
+                            "completion_seq": 21, "state_change_seq": 21})
+        self.event()
+        self.assertEqual(self.icons()["pair"], "🆘")
+        self.assertEqual([a["tokens"]["action_icon"] for a in self.agents], ["🆘", "✅"])
+        self.spaces[0]["agent_status"] = self.agents[0]["agent_status"] = "working"
+        self.event()
+        self.assertEqual(self.icons()["pair"], "⏳")
+        self.assertEqual([a["tokens"]["action_icon"] for a in self.agents], ["⏳", "✅"])
+
+    def test_hidden_pins_stay_protected_and_repeat_updates_are_noops(self):
+        self.populate([("help", "blocked"), ("Zulu", "idle", 3), ("Alpha", "unknown")])
+        self.event()
+        self.assertEqual(self.ids(), ["Alpha", "Zulu", "help"])
+        self.assertEqual(self.spaces[0]["tokens"]["pin"], "1")
+        self.assertIn("pin_break", self.spaces[1]["tokens"])
+        self.assertNotIn("★", str(self.spaces))
+        self.metadata_calls.clear()
+        self.pane_calls.clear()
+        self.assertFalse(self.event())
+        self.assertEqual(self.metadata_calls + self.pane_calls, [])
+
+    def test_hud_recovers_missed_events_without_counting_seen_finishes(self):
+        self.populate([("old", "idle", 4), ("new", "done", 5), ("help", "blocked"), ("run", "working")])
+        with patch.object(status_lights, "check_and_notify_stale_client", return_value=False), \
+                patch.object(status_lights, "read_subscription_pace", return_value=""):
+            hud = status_lights.run_hud(self.env)
+        self.assertEqual(hud, "🆘1 ✅1 ⏳1")
+        self.assertEqual(self.icons(), {"old": "✅", "new": "✅", "help": "🆘", "run": "⏳"})
+        self.assertEqual(self.moves, [])
+
+    def test_wide_icons_fit_the_hud_budget(self):
+        self.populate([("new", "done", 5), ("help", "blocked"), ("run", "working")])
+        hud = status_lights.format_hud(
+            self.spaces, {"car_online": True, "active_label": "A long project name",
+                          "core_pulse": {"score": 90, "grade": "B+"}},
+            stale_client=True, sub_pace="SUB Codex ~-50% · Grok ~-50% · Claude ~-50%", action_icons=True)
+        self.assertTrue(hud.startswith("🆘1 ✅1 ⏳1"))
+        self.assertTrue(hud.endswith("Claude ~-50%"))
+        self.assertLessEqual(len(hud) + 3, status_lights.MAX_HUD_CHARS)
+
+    def test_hud_reads_counts_without_racing_a_busy_sort(self):
+        self.populate([("alert", "blocked")])
+        with patch.object(status_lights.fcntl, "flock", side_effect=BlockingIOError):
+            result = status_lights.hud_workspaces(self.env["HERDR_SOCKET_PATH"], Path(self.tmp.name), True)
+        self.assertEqual(result, self.spaces)
+        self.assertEqual(self.pane_calls + self.metadata_calls, [])
 
 
 class PinnedTopTest(Harness):

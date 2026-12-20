@@ -19,9 +19,8 @@ for its own lights (`workspace/aggregate.rs`):
    finish first; no completion number sits last.
 5. **Dim, no agent**, in existing order.
 
-Focus never promotes anything. Looking at a finished project turns teal into a
-hollow ring, so it drops below green: once you have seen it, it is no longer
-"just finished".
+Opening a finished project moves it below active work. With the optional
+action icons, its check stays bright even after it leaves the unseen queue.
 
 `test_status_lights.LockedContractTest` pins every rule above. If you change the
 sorter and one of those tests fails, the change is wrong, not the test.
@@ -58,12 +57,33 @@ Drop a `pinned.json` file in the plugin config directory
 }
 ```
 
-Pinned workspaces stay locked at the top in their exact configured order
+Pinned workspaces stay locked at the top in alphabetical order
 regardless of status (matched by `workspace_id` or case-insensitive label;
 missing names are skipped). Everything below them sorts in light order. The
 plugin sets a `$pin_break` metadata token on the last matched pinned workspace
 so `[ui.sidebar.spaces]` in `config.toml` can render a divider row directly
 below the pinned block without adding a dummy workspace.
+
+## Large sidebar icons
+
+Set `"action_icons": true` in the plugin's `pinned.json` and use
+`$action_icon` in place of `state_icon` in both sidebar layouts. Keep
+`$pin_break` to separate pinned projects. Leave `$pin` out of the rows
+to hide stars while retaining the pin metadata for other tools.
+
+```toml
+[ui.sidebar.spaces]
+rows = [["$action_icon", "workspace"], ["$pin_break"]]
+
+[ui.sidebar.agents]
+rows = [["$action_icon", "workspace", "agent"]]
+```
+
+🆘 means the agent needs input, ✅ means it finished, and ⏳ means
+it's working. A pause mark indicates an idle agent with no completion.
+`>_` means Herdr has no known agent status. A viewed completion keeps
+its check only while its completion sequence matches the current state.
+The optional `--hud` counts only unseen finishes and refreshes missed icons.
 
 ## Weekly subscription pace
 

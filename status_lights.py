@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
-"""Sort Herdr projects by their status light: red, teal, green, hollow, dim.
+"""Sort Herdr projects by attention priority, independently of icon styling.
 
 LOCKED CONTRACT (Fred, 2026-10-08, OMW-HERDR-ORDER). Do not change without him.
   1. Needs attention (blocked, red) at the very top, newest first.
-  2. Just finished (done, teal check: finished and not looked at yet) directly
+  2. Just finished (done: finished and not looked at yet) directly
      under it, most recent finish first, by Herdr's completion_seq.
-  3. Working (green), in existing order.
-  4. Idle (hollow: finished and already seen, or waiting), most recent finish first.
+  3. Working, in existing order.
+  4. Idle (finished and already seen, or waiting), most recent finish first.
   5. Unknown (dim, no agent), in existing order.
 This is Herdr's own light priority (workspace/aggregate.rs), so the list
 always reads top to bottom in light order. Focus never promotes anything;
-looking at a finished project turns teal to hollow and drops it below green.
+looking at a finished project drops it below working without erasing its check.
 test_status_lights.LockedContractTest pins every rule above.
 """
 
@@ -33,6 +33,9 @@ MAX_REPLY = 4 * 1024 * 1024
 PIN_SOURCE = "status-lights"
 PIN_BREAK_TOKEN = "pin_break"
 PIN_TOKEN = "pin"
+ACTION_TOKEN = "action_icon"
+# Every icon occupies two terminal cells, including the quiet pause and shell prompt.
+ACTION_ICONS = {"blocked": "🆘", "done": "✅", "working": "⏳", "idle": "▍▍", "unknown": ">_"}
 VIEWER_TOKEN = "car"
 GIT_SYNC_TOKEN = "git_sync"
 GIT_CONFLICT_TOKEN = "conflict"
@@ -205,6 +208,7 @@ def load_config(environ):
         "pinned": [],
         "break_text": DEFAULT_BREAK_TEXT,
         "pin_marker": "",
+        "action_icons": False,
         "viewer_status_socket": "",
         "viewer_badge": DEFAULT_VIEWER_BADGE,
         "raw": {},
@@ -239,6 +243,7 @@ def load_config(environ):
         "pinned": pinned,
         "break_text": break_text,
         "pin_marker": pin_marker,
+        "action_icons": raw_obj.get("action_icons") is True,
         "viewer_status_socket": viewer_sock,
         "viewer_badge": viewer_badge,
         "raw": raw_obj,
@@ -484,6 +489,38 @@ def find_git_overlaps(spaces, agents=(), state_dir=None, key=None, now_ts=None, 
     return badges_by_wid, overlaps
 
 
+def sync_action_icons(socket_path, spaces, agents):
+    """Keep a viewed finish visible without promoting it to unseen Done."""
+    def publish(kind, row, icon):
+        key = kind + "_id"
+        if not row.get(key) or (row.get("tokens") or {}).get(ACTION_TOKEN) == icon:
+            return False
+        request(socket_path, kind + ".report_metadata", {
+            key: row[key], "source": PIN_SOURCE, "tokens": {ACTION_TOKEN: icon},
+        })
+        return True
+
+    changed = False
+    completed = set()
+    for agent in agents:
+        status = agent.get("agent_status")
+        seq = agent.get("completion_seq")
+        if (status == "idle" and isinstance(seq, int) and seq > 0
+                and seq == agent.get("state_change_seq")):
+            status = "done"
+        if status == "done":
+            completed.add(agent["workspace_id"])
+        changed |= publish("pane", agent, ACTION_ICONS.get(status, ACTION_ICONS["unknown"]))
+
+    for space in spaces:
+        # Herdr already aggregates panes: blocked and working beat old finishes.
+        status = space.get("agent_status")
+        if status == "idle" and space["workspace_id"] in completed:
+            status = "done"
+        changed |= publish("workspace", space, ACTION_ICONS.get(status, ACTION_ICONS["unknown"]))
+    return changed
+
+
 def sync_tokens(socket_path, wanted, pinned, break_text, pin_marker="",
                 viewer_wid=None, viewer_badge=DEFAULT_VIEWER_BADGE, manage_viewer=False,
                 git_sync_map=None, conflict_map=None, notes_map=None):
@@ -652,6 +689,7 @@ def run(environ, now=False):
         # must always sort the current visible lights, not old event payloads.
         spaces = request(socket_path, "workspace.list", {})["workspaces"]
         agents = request(socket_path, "agent.list", {}).get("agents", [])
+        icons_changed = cfg["action_icons"] and sync_action_icons(socket_path, spaces, agents)
         old_pin_map = load_pin_map(pm_path)
         pinned, next_pin_map, pinned_changed = reconcile_renamed_pins(spaces, cfg, old_pin_map)
         if next_pin_map != old_pin_map:
@@ -672,7 +710,7 @@ def run(environ, now=False):
         )
         ids = [space["workspace_id"] for space in wanted]
         if ids == [space["workspace_id"] for space in spaces]:
-            return tokens_changed or pinned_changed
+            return icons_changed or tokens_changed or pinned_changed
         request(socket_path, "workspace.move_block", {
             "workspace_ids": ids, "before_workspace_id": None,
         })
@@ -985,19 +1023,17 @@ def read_subscription_pace(now_s=None, home=None):
     return "SUB " + " · ".join(label(name) for name in PROVIDERS)
 
 
-def format_hud(spaces, viewer_status=None, viewer_badge=DEFAULT_VIEWER_BADGE, stale_client=False, sub_pace=None):
+def format_hud(spaces, viewer_status=None, viewer_badge=DEFAULT_VIEWER_BADGE, stale_client=False,
+               sub_pace=None, action_icons=False):
     counts = {"blocked": 0, "done": 0, "working": 0}
     for space in spaces:
         st = space.get("agent_status")
         if st in counts:
             counts[st] += 1
-    light_parts = []
-    if counts["blocked"]:
-        light_parts.append(f"×{counts['blocked']}")
-    if counts["done"]:
-        light_parts.append(f"✓{counts['done']}")
-    if counts["working"]:
-        light_parts.append(f"◐{counts['working']}")
+    icons = ACTION_ICONS if action_icons else {"blocked": "×", "done": "✓", "working": "◐"}
+    light_parts = [f"{icons[state]}{count}" for state, count in counts.items() if count]
+    # Each full-width action glyph uses a second terminal column.
+    limit = MAX_HUD_CHARS - (len(light_parts) if action_icons else 0)
     segments = [" ".join(light_parts) if light_parts else "○"]
 
     if stale_client:
@@ -1036,9 +1072,9 @@ def format_hud(spaces, viewer_status=None, viewer_badge=DEFAULT_VIEWER_BADGE, st
     if sub_pace:
         # Herdr clips a command at 80 characters. Reserve the provider names
         # and numbers first, even with an active project or three busy counts.
-        if len(text) + 3 + len(sub_pace) > MAX_HUD_CHARS:
+        if len(text) + 3 + len(sub_pace) > limit:
             sub_pace = sub_pace.replace(" · ", " ")
-        space = MAX_HUD_CHARS - len(sub_pace) - 3
+        space = limit - len(sub_pace) - 3
         if len(text) > space and len(segments) > 1:
             for i, part in enumerate(segments):
                 if part.startswith(viewer_badge + " "):
@@ -1050,16 +1086,34 @@ def format_hud(spaces, viewer_status=None, viewer_badge=DEFAULT_VIEWER_BADGE, st
         if len(text) > space:
             text = text[:space - 1].rstrip() + "…"
         text += " │ " + sub_pace
-    if len(text) > MAX_HUD_CHARS:
-        text = text[:MAX_HUD_CHARS - 1] + "…"
+    if len(text) > limit:
+        text = text[:limit - 1] + "…"
     return text
+
+
+def hud_workspaces(socket_path, state_dir, action_icons):
+    # Seed on attach and recover missed events. Never wait behind a sorting hook.
+    if action_icons:
+        state_dir.mkdir(parents=True, exist_ok=True)
+        key = hashlib.sha256(socket_path.encode()).hexdigest()[:24]
+        with (state_dir / (key + ".lights.lock")).open("a+") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                pass
+            else:
+                spaces = request(socket_path, "workspace.list", {})["workspaces"]
+                agents = request(socket_path, "agent.list", {}).get("agents", [])
+                sync_action_icons(socket_path, spaces, agents)
+                return spaces
+    return request(socket_path, "workspace.list", {})["workspaces"]
 
 
 def run_hud(environ):
     socket_path = resolve_socket_path(environ)
     state_dir = resolve_state_dir(environ)
     cfg = load_config(environ)
-    spaces = request(socket_path, "workspace.list", {})["workspaces"]
+    spaces = hud_workspaces(socket_path, state_dir, cfg["action_icons"])
     viewer_sock = cfg["viewer_status_socket"]
     viewer_status = read_viewer_status(viewer_sock) if viewer_sock else None
     if viewer_sock:
@@ -1076,6 +1130,7 @@ def run_hud(environ):
         viewer_badge=cfg["viewer_badge"],
         stale_client=stale_client,
         sub_pace=sub_pace,
+        action_icons=cfg["action_icons"],
     )
     print(out, flush=True)
     return out
