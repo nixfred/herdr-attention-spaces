@@ -21,6 +21,8 @@ class Harness(unittest.TestCase):
         self.moves = []
         self.metadata_calls = []
         self.pane_calls = []
+        self.pane_reads = []
+        self.pane_text = {}
         self.notifications = []
         self.focus = "pulse"
         self.mock = patch.object(status_lights, "request", self.request)
@@ -50,11 +52,21 @@ class Harness(unittest.TestCase):
             if agent["workspace_id"] == wid:
                 agent.update(agent_status="done", state_change_seq=seq, completion_seq=seq)
 
-    def request(self, socket_path, method, params):
+    def request(self, socket_path, method, params, *, timeout=3):
         if method == "workspace.list":
             return {"workspaces": list(self.spaces)}
         if method == "agent.list":
             return {"agents": list(self.agents)}
+        if method == "pane.read":
+            self.assertLessEqual(timeout, 0.2)
+            self.assertEqual(params["source"], "detection")
+            self.assertEqual(params["lines"], 16)
+            pane_id = params["pane_id"]
+            self.pane_reads.append(pane_id)
+            text = self.pane_text[pane_id]
+            if isinstance(text, Exception):
+                raise text
+            return {"read": {"text": text, "pane_id": pane_id}}
         if method == "pane.report_metadata":
             self.pane_calls.append(params)
             agent = next(a for a in self.agents if a["pane_id"] == params["pane_id"])
@@ -265,7 +277,7 @@ class ActionIconTest(Harness):
             self.assertEqual(row["tokens"]["project_title"], "✅My app Web-v2")
 
     def test_project_titles_share_a_two_column_icon_prefix(self):
-        for state, prefix in (("working", "⏳"), ("blocked", "🆘"), ("done", "🆕"), ("viewed", "✅"),
+        for state, prefix in (("working", "⏳"), ("sleeping", "💤"), ("blocked", "🆘"), ("done", "🆕"), ("viewed", "✅"),
                               ("idle", "‖ "), ("unknown", "› ")):
             icon = status_lights.ACTION_ICONS[state]
             self.assertEqual(status_lights.project_title(icon, "Repo.UI"), prefix + "Repo UI")
@@ -360,13 +372,14 @@ class ActionIconTest(Harness):
 
     def test_wide_icons_fit_the_hud_budget(self):
         self.populate([("new", "done", 5), ("help", "blocked"), ("run", "working")])
+        self.spaces.append({"workspace_id": "wait", "agent_status": "working", "tokens": {"action_icon": "💤"}})
         hud = status_lights.format_hud(
             self.spaces, {"car_online": True, "active_label": "A long project name",
                           "core_pulse": {"score": 90, "grade": "B+"}},
             stale_client=True, sub_pace="SUB Codex ~-50% · Grok ~-50% · Claude ~-50%", action_icons=True)
-        self.assertTrue(hud.startswith("🆘1 🆕1 ⏳1"))
+        self.assertTrue(hud.startswith("🆘1 🆕1 ⏳1 💤1"))
         self.assertTrue(hud.endswith("Claude ~-50%"))
-        self.assertLessEqual(len(hud) + 3, status_lights.MAX_HUD_CHARS)
+        self.assertLessEqual(len(hud) + 4, status_lights.MAX_HUD_CHARS)
 
     def test_hud_reads_counts_without_racing_a_busy_sort(self):
         self.populate([("alert", "blocked")])
@@ -374,6 +387,92 @@ class ActionIconTest(Harness):
             result = status_lights.hud_workspaces(self.env["HERDR_SOCKET_PATH"], Path(self.tmp.name), True)
         self.assertEqual(result, self.spaces)
         self.assertEqual(self.pane_calls + self.metadata_calls, [])
+
+
+class ScheduledWaitTest(Harness):
+    timer = "• Waiting for next check (3h 01m 26s • esc to interrupt)"
+    footer = "\n  └ Tip: Press f3 to search this conversation.\n\n\n› Ask Codex to do anything\n\n  context"
+
+    def setUp(self):
+        super().setUp()
+        self.config = Path(self.tmp.name) / "pinned.json"
+        self.config.write_text('{"action_icons":true,"codex_wait_icon":true}')
+        self.populate([("repo", "working")])
+        self.agents[0]["agent"] = "codex"
+        self.pane_text["repo:p1"] = self.timer + self.footer
+
+    def hud(self):
+        with patch.object(status_lights, "check_and_notify_stale_client", return_value=False), \
+                patch.object(status_lights, "read_subscription_pace", return_value=""):
+            return status_lights.run_hud(self.env)
+
+    def test_wait_wake_finish_and_review_without_reordering(self):
+        # The server stays working through sleep and wake, so neither emits an event.
+        self.assertEqual(self.hud(), "💤1")
+        for row in self.agents + self.spaces:
+            self.assertEqual(row["agent_status"], "working")
+            self.assertEqual(row["tokens"]["project_title"], "💤repo")
+        self.assertEqual(status_lights.format_hud(self.spaces), "◐1")
+        self.metadata_calls.clear()
+        self.pane_calls.clear()
+        self.assertEqual(self.hud(), "💤1")
+        self.assertEqual(self.metadata_calls + self.pane_calls, [])
+        self.pane_text["repo:p1"] = self.timer + "\n• Working (3h 01m 27s • esc to interrupt)" + self.footer
+        self.assertEqual(self.hud(), "⏳1")
+        for row in self.agents + self.spaces:
+            self.assertEqual(row["tokens"]["project_title"], "⏳repo")
+        self.finish("repo", 23)
+        self.assertEqual(self.hud(), "🆕1")
+        self.spaces[0]["agent_status"] = self.agents[0]["agent_status"] = "idle"
+        self.assertEqual(self.hud(), "○")
+        self.assertEqual(self.agents[0]["tokens"]["action_icon"], "✅")
+        self.assertEqual(self.spaces[0]["tokens"]["action_icon"], "✅")
+        self.assertEqual(self.moves, [])
+        self.assertEqual(self.pane_reads, ["repo:p1"] * 3)
+
+    def test_wait_with_viewed_active_and_blocked_siblings(self):
+        sibling = {"workspace_id": "repo", "pane_id": "repo:p2", "agent": "other",
+                   "agent_status": "idle", "completion_seq": 7, "state_change_seq": 7}
+        self.agents.append(sibling)
+        self.event()
+        self.assertEqual([a["tokens"]["action_icon"] for a in self.agents], ["💤", "✅"])
+        self.assertEqual(self.spaces[0]["tokens"]["action_icon"], "💤")
+        sibling["agent_status"] = "working"
+        self.assertEqual(self.hud(), "⏳1")
+        self.assertEqual(self.spaces[0]["tokens"]["action_icon"], "⏳")
+        sibling["agent_status"] = self.spaces[0]["agent_status"] = "blocked"
+        self.assertEqual(self.hud(), "🆘1")
+        self.assertEqual(self.spaces[0]["tokens"]["action_icon"], "🆘")
+        self.assertEqual(self.pane_reads, ["repo:p1"] * 3)
+
+    def test_sleeping_tabs_count_once_and_busy_sort_uses_published_icon(self):
+        self.agents.append(dict(self.agents[0], pane_id="repo:p2"))
+        self.pane_text["repo:p2"] = "◦ Waiting for next check (8s)\n──────\n› "
+        self.assertEqual(self.hud(), "💤1")
+        self.assertEqual([a["tokens"]["action_icon"] for a in self.agents], ["💤", "💤"])
+        with patch.object(status_lights.fcntl, "flock", side_effect=BlockingIOError):
+            self.assertEqual(self.hud(), "💤1")
+        self.assertEqual(self.pane_reads, ["repo:p1", "repo:p2"])
+
+    def test_no_match_for_history_typed_text_or_unreadable_snapshot(self):
+        for text in (self.timer, self.timer + "\n  Finished checking." + self.footer,
+                     self.timer + "\n› previous\n\n› another prompt", "› " + self.timer,
+                     "• Waiting for next check" + self.footer, "• Waiting for input (8s)" + self.footer,
+                     "• Running checks (3m 05s • esc to interrupt)" + self.footer, None,
+                     TimeoutError(), RuntimeError("pane closed")):
+            with self.subTest(text=text):
+                self.pane_text["repo:p1"] = text
+                self.assertEqual(self.hud(), "⏳1")
+
+    def test_reads_require_both_settings_and_working_codex(self):
+        self.config.write_text('{"action_icons":true}')
+        self.assertEqual(self.hud(), "⏳1")
+        self.config.write_text('{"codex_wait_icon":true}')
+        self.assertEqual(self.hud(), "◐1")
+        self.config.write_text('{"action_icons":true,"codex_wait_icon":true}')
+        self.agents[0]["agent"] = "other"
+        self.assertEqual(self.hud(), "⏳1")
+        self.assertEqual(self.pane_reads, [])
 
 
 class PinnedTopTest(Harness):

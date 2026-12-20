@@ -95,6 +95,19 @@ icons and titles. Enable the plugin on each server before switching to
 this layout. To keep Herdr's native labels, use `["$action_icon", "workspace"]`
 instead of the title row.
 
+### Scheduled Codex checks
+
+Set `"codex_wait_icon": true` alongside `"action_icons": true` to show
+💤 when Codex displays its live “Waiting for next check” timer. This
+setting defaults to off. When enabled, the plugin checks the last 16
+lines of each working Codex pane locally. It discards the text after
+matching and stores only the icon and project title in Herdr.
+
+An active sibling keeps the project at ⏳ and a request for help keeps
+🆘. The HUD counts each waiting project once. Keep `--hud` enabled to
+refresh the icon when a timer starts or ends between Herdr events.
+The underlying turn, completion history, pins and sort order stay intact.
+
 ## Weekly subscription pace
 
 The `--hud` command shows Codex, Grok and Claude separately in the tab bar.

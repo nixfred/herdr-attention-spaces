@@ -20,6 +20,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import socket
 import subprocess
 import sys
@@ -38,7 +39,11 @@ TITLE_TOKEN = "project_title"
 MAX_METADATA_CHARS = 80
 # Every icon occupies two terminal cells, including the quiet pause and shell prompt.
 ACTION_ICONS = {"blocked": "🆘", "done": "🆕", "viewed": "✅",
-                "working": "⏳", "idle": "▍▍", "unknown": ">_"}
+                "working": "⏳", "sleeping": "💤", "idle": "▍▍", "unknown": ">_"}
+CODEX_WAIT = re.compile(
+    r"(?:[•◦]\s+)?Waiting for next check \((?:\d+h )?(?:\d+m )?\d+s"
+    r"(?: • [^()\n]{1,32} to interrupt)?\)(?: · .+)?"
+)
 VIEWER_TOKEN = "car"
 GIT_SYNC_TOKEN = "git_sync"
 GIT_CONFLICT_TOKEN = "conflict"
@@ -49,10 +54,10 @@ DEFAULT_VIEWER_BADGE = "CAR"
 MAX_HUD_CHARS = 78
 
 
-def request(socket_path, method, params):
+def request(socket_path, method, params, *, timeout=3):
     request_id = "status-lights:" + uuid.uuid4().hex
     with socket.socket(socket.AF_UNIX) as connection:
-        connection.settimeout(3)
+        connection.settimeout(timeout)
         connection.connect(socket_path)
         connection.sendall((json.dumps({"id": request_id, "method": method,
                                         "params": params}) + "\n").encode())
@@ -212,6 +217,7 @@ def load_config(environ):
         "break_text": DEFAULT_BREAK_TEXT,
         "pin_marker": "",
         "action_icons": False,
+        "codex_wait_icon": False,
         "viewer_status_socket": "",
         "viewer_badge": DEFAULT_VIEWER_BADGE,
         "raw": {},
@@ -247,6 +253,7 @@ def load_config(environ):
         "break_text": break_text,
         "pin_marker": pin_marker,
         "action_icons": raw_obj.get("action_icons") is True,
+        "codex_wait_icon": raw_obj.get("codex_wait_icon") is True,
         "viewer_status_socket": viewer_sock,
         "viewer_badge": viewer_badge,
         "raw": raw_obj,
@@ -501,7 +508,31 @@ def project_title(icon, label):
     return title[:MAX_METADATA_CHARS].rstrip()
 
 
-def sync_action_icons(socket_path, spaces, agents):
+def codex_waiting(socket_path, pane_id):
+    """Only the live timer above the last composer identifies a scheduled wait."""
+    try:
+        result = request(socket_path, "pane.read", {
+            "pane_id": pane_id, "source": "detection", "format": "text", "lines": 16,
+        }, timeout=0.2)
+        read = result["read"]
+        text = read["text"]
+        if read["pane_id"] != pane_id or not isinstance(text, str):
+            return False
+    except (OSError, ValueError, RuntimeError, KeyError, TypeError):
+        return False
+    # Ignore old timers in the conversation and anything typed into the prompt.
+    lines = reversed(text.splitlines())
+    if not any(line.startswith("›") for line in lines):
+        return False
+    for line in lines:
+        line = line.strip()
+        if not line.strip("─") or line.startswith("└ Tip:"):
+            continue
+        return CODEX_WAIT.fullmatch(line) is not None
+    return False
+
+
+def sync_action_icons(socket_path, spaces, agents, codex_wait_icon=False):
     """Keep a viewed finish visible without promoting it to unseen Done."""
     labels = {s["workspace_id"]: s.get("label") or s["workspace_id"] for s in spaces}
 
@@ -517,12 +548,23 @@ def sync_action_icons(socket_path, spaces, agents):
         request(socket_path, kind + ".report_metadata", {
             key: row[key], "source": PIN_SOURCE, "tokens": {ACTION_TOKEN: icon, TITLE_TOKEN: title},
         })
+        # The HUD uses this snapshot immediately, before another workspace.list.
+        row["tokens"] = {**tokens, ACTION_TOKEN: icon, TITLE_TOKEN: title}
         return True
 
     changed = False
     viewed_finishes = set()
+    sleeping = set()
+    working = set()
     for agent in agents:
         status = agent.get("agent_status")
+        if status == "working" and codex_wait_icon:
+            if (agent.get("agent") == "codex" and agent.get("pane_id")
+                    and codex_waiting(socket_path, agent["pane_id"])):
+                status = "sleeping"
+                sleeping.add(agent["workspace_id"])
+            else:
+                working.add(agent["workspace_id"])
         seq = agent.get("completion_seq")
         if (status == "idle" and isinstance(seq, int) and seq > 0
                 and seq == agent.get("state_change_seq")):
@@ -531,9 +573,13 @@ def sync_action_icons(socket_path, spaces, agents):
             viewed_finishes.add(agent["workspace_id"])
         changed |= publish("pane", agent, ACTION_ICONS.get(status, ACTION_ICONS["unknown"]))
 
+    # This is a display distinction only. Keep Herdr's status and sort order.
+    only_waiting = sleeping - working
     for space in spaces:
         # Herdr already aggregates panes: blocked and working beat old finishes.
         status = space.get("agent_status")
+        if status == "working" and space["workspace_id"] in only_waiting:
+            status = "sleeping"
         if status == "idle" and space["workspace_id"] in viewed_finishes:
             status = "viewed"
         changed |= publish("workspace", space, ACTION_ICONS.get(status, ACTION_ICONS["unknown"]))
@@ -708,7 +754,7 @@ def run(environ, now=False):
         # must always sort the current visible lights, not old event payloads.
         spaces = request(socket_path, "workspace.list", {})["workspaces"]
         agents = request(socket_path, "agent.list", {}).get("agents", [])
-        icons_changed = cfg["action_icons"] and sync_action_icons(socket_path, spaces, agents)
+        icons_changed = cfg["action_icons"] and sync_action_icons(socket_path, spaces, agents, cfg["codex_wait_icon"])
         old_pin_map = load_pin_map(pm_path)
         pinned, next_pin_map, pinned_changed = reconcile_renamed_pins(spaces, cfg, old_pin_map)
         if next_pin_map != old_pin_map:
@@ -1045,8 +1091,12 @@ def read_subscription_pace(now_s=None, home=None):
 def format_hud(spaces, viewer_status=None, viewer_badge=DEFAULT_VIEWER_BADGE, stale_client=False,
                sub_pace=None, action_icons=False):
     counts = {"blocked": 0, "done": 0, "working": 0}
+    if action_icons:
+        counts["sleeping"] = 0
     for space in spaces:
         st = space.get("agent_status")
+        if action_icons and st == "working" and (space.get("tokens") or {}).get(ACTION_TOKEN) == ACTION_ICONS["sleeping"]:
+            st = "sleeping"
         if st in counts:
             counts[st] += 1
     icons = ACTION_ICONS if action_icons else {"blocked": "×", "done": "✓", "working": "◐"}
@@ -1110,7 +1160,7 @@ def format_hud(spaces, viewer_status=None, viewer_badge=DEFAULT_VIEWER_BADGE, st
     return text
 
 
-def hud_workspaces(socket_path, state_dir, action_icons):
+def hud_workspaces(socket_path, state_dir, action_icons, codex_wait_icon=False):
     # Seed on attach and recover missed events. Never wait behind a sorting hook.
     if action_icons:
         state_dir.mkdir(parents=True, exist_ok=True)
@@ -1123,7 +1173,7 @@ def hud_workspaces(socket_path, state_dir, action_icons):
             else:
                 spaces = request(socket_path, "workspace.list", {})["workspaces"]
                 agents = request(socket_path, "agent.list", {}).get("agents", [])
-                sync_action_icons(socket_path, spaces, agents)
+                sync_action_icons(socket_path, spaces, agents, codex_wait_icon)
                 return spaces
     return request(socket_path, "workspace.list", {})["workspaces"]
 
@@ -1132,7 +1182,7 @@ def run_hud(environ):
     socket_path = resolve_socket_path(environ)
     state_dir = resolve_state_dir(environ)
     cfg = load_config(environ)
-    spaces = hud_workspaces(socket_path, state_dir, cfg["action_icons"])
+    spaces = hud_workspaces(socket_path, state_dir, cfg["action_icons"], cfg["codex_wait_icon"])
     viewer_sock = cfg["viewer_status_socket"]
     viewer_status = read_viewer_status(viewer_sock) if viewer_sock else None
     if viewer_sock:
