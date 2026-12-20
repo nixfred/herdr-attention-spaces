@@ -85,8 +85,9 @@ rows = [
 rows = [[{ token = "$project_title", bold = true, dim = false }], ["agent", "tab"]]
 ```
 
-🆘 means the agent needs input, ✅ means it finished, and ⏳ means
-it's working. A pause mark indicates an idle agent with no completion.
+🆘 means the agent needs input and ⏳ means it's working. 🆕 marks a
+finished result waiting for review. Opening the finished pane changes
+its icon to ✅. A pause mark indicates an idle agent with no completion.
 `›` means Herdr has no known agent status. A viewed completion keeps
 its check only while its completion sequence matches the current state.
 The optional `--hud` counts only unseen finishes and refreshes missed

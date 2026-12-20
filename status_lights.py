@@ -37,7 +37,8 @@ ACTION_TOKEN = "action_icon"
 TITLE_TOKEN = "project_title"
 MAX_METADATA_CHARS = 80
 # Every icon occupies two terminal cells, including the quiet pause and shell prompt.
-ACTION_ICONS = {"blocked": "🆘", "done": "✅", "working": "⏳", "idle": "▍▍", "unknown": ">_"}
+ACTION_ICONS = {"blocked": "🆘", "done": "🆕", "viewed": "✅",
+                "working": "⏳", "idle": "▍▍", "unknown": ">_"}
 VIEWER_TOKEN = "car"
 GIT_SYNC_TOKEN = "git_sync"
 GIT_CONFLICT_TOKEN = "conflict"
@@ -519,22 +520,22 @@ def sync_action_icons(socket_path, spaces, agents):
         return True
 
     changed = False
-    completed = set()
+    viewed_finishes = set()
     for agent in agents:
         status = agent.get("agent_status")
         seq = agent.get("completion_seq")
         if (status == "idle" and isinstance(seq, int) and seq > 0
                 and seq == agent.get("state_change_seq")):
-            status = "done"
-        if status == "done":
-            completed.add(agent["workspace_id"])
+            # Herdr reports unseen finishes as done and viewed ones as idle.
+            status = "viewed"
+            viewed_finishes.add(agent["workspace_id"])
         changed |= publish("pane", agent, ACTION_ICONS.get(status, ACTION_ICONS["unknown"]))
 
     for space in spaces:
         # Herdr already aggregates panes: blocked and working beat old finishes.
         status = space.get("agent_status")
-        if status == "idle" and space["workspace_id"] in completed:
-            status = "done"
+        if status == "idle" and space["workspace_id"] in viewed_finishes:
+            status = "viewed"
         changed |= publish("workspace", space, ACTION_ICONS.get(status, ACTION_ICONS["unknown"]))
     return changed
 

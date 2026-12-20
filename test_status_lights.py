@@ -48,7 +48,7 @@ class Harness(unittest.TestCase):
                 space["agent_status"] = "done"
         for agent in self.agents:
             if agent["workspace_id"] == wid:
-                agent.update(agent_status="idle", state_change_seq=seq, completion_seq=seq)
+                agent.update(agent_status="done", state_change_seq=seq, completion_seq=seq)
 
     def request(self, socket_path, method, params):
         if method == "workspace.list":
@@ -265,7 +265,7 @@ class ActionIconTest(Harness):
             self.assertEqual(row["tokens"]["project_title"], "✅My app Web-v2")
 
     def test_project_titles_share_a_two_column_icon_prefix(self):
-        for state, prefix in (("working", "⏳"), ("blocked", "🆘"), ("done", "✅"),
+        for state, prefix in (("working", "⏳"), ("blocked", "🆘"), ("done", "🆕"), ("viewed", "✅"),
                               ("idle", "‖ "), ("unknown", "› ")):
             icon = status_lights.ACTION_ICONS[state]
             self.assertEqual(status_lights.project_title(icon, "Repo.UI"), prefix + "Repo UI")
@@ -280,19 +280,24 @@ class ActionIconTest(Harness):
         self.assertFalse(self.event())
         self.assertEqual(self.metadata_calls + self.pane_calls, [])
 
-    def test_both_lists_keep_the_check_after_viewing_then_clear_on_new_work(self):
+    def test_both_lists_switch_new_to_check_on_view_then_clear_on_new_work(self):
         self.populate([("project", "working"), ("other", "working")])
         self.event()
         self.assertEqual(self.icons()["project"], "⏳")
         self.finish("project", 42)
         self.event(status="idle")
-        self.assertEqual(self.icons()["project"], "✅")
-        self.assertEqual(self.agents[0]["tokens"]["action_icon"], "✅")
+        self.assertEqual(self.icons()["project"], "🆕")
+        self.assertEqual(self.agents[0]["tokens"]["action_icon"], "🆕")
+        self.assertEqual(self.spaces[0]["tokens"]["project_title"], "🆕project")
+        self.assertEqual(self.agents[0]["tokens"]["project_title"], "🆕project")
         self.spaces[0]["agent_status"] = "idle"
+        self.agents[0]["agent_status"] = "idle"
         self.event(name="workspace.focused")
         self.assertEqual(self.ids(), ["other", "project"])
         self.assertEqual(self.icons()["project"], "✅")
         self.assertEqual(self.agents[0]["tokens"]["action_icon"], "✅")
+        self.assertEqual(self.spaces[1]["tokens"]["project_title"], "✅project")
+        self.assertEqual(self.agents[0]["tokens"]["project_title"], "✅project")
         for status, icon in (("working", "⏳"), ("blocked", "🆘"), ("idle", "▍▍")):
             next(s for s in self.spaces if s["workspace_id"] == "project")["agent_status"] = status
             self.agents[0].update(agent_status=status, state_change_seq=43)
@@ -303,8 +308,20 @@ class ActionIconTest(Harness):
     def test_idle_without_completion_and_shell_do_not_show_done(self):
         self.populate([("fresh", "idle"), ("shell", "unknown"), ("done", "done", 7)])
         self.event()
-        self.assertEqual(self.icons(), {"done": "✅", "fresh": "▍▍", "shell": ">_"})
+        self.assertEqual(self.icons(), {"done": "🆕", "fresh": "▍▍", "shell": ">_"})
         self.assertEqual(self.agents[0]["tokens"]["action_icon"], "▍▍")
+
+    def test_unseen_tab_keeps_new_badge_until_last_finish_is_viewed(self):
+        self.populate([("pair", "done", 10)])
+        self.agents.append({"workspace_id": "pair", "pane_id": "pair:p2", "agent_status": "idle",
+                            "completion_seq": 11, "state_change_seq": 11})
+        self.event(name="tab.focused")
+        self.assertEqual(self.icons()["pair"], "🆕")
+        self.assertEqual([a["tokens"]["action_icon"] for a in self.agents], ["🆕", "✅"])
+        self.spaces[0]["agent_status"] = self.agents[0]["agent_status"] = "idle"
+        self.event(name="tab.focused")
+        self.assertEqual(self.icons()["pair"], "✅")
+        self.assertEqual(status_lights.format_hud(self.spaces, action_icons=True), "○")
 
     def test_help_and_progress_win_over_a_finished_sibling(self):
         self.populate([("pair", "blocked", 22)])
@@ -337,8 +354,8 @@ class ActionIconTest(Harness):
         with patch.object(status_lights, "check_and_notify_stale_client", return_value=False), \
                 patch.object(status_lights, "read_subscription_pace", return_value=""):
             hud = status_lights.run_hud(self.env)
-        self.assertEqual(hud, "🆘1 ✅1 ⏳1")
-        self.assertEqual(self.icons(), {"old": "✅", "new": "✅", "help": "🆘", "run": "⏳"})
+        self.assertEqual(hud, "🆘1 🆕1 ⏳1")
+        self.assertEqual(self.icons(), {"old": "✅", "new": "🆕", "help": "🆘", "run": "⏳"})
         self.assertEqual(self.moves, [])
 
     def test_wide_icons_fit_the_hud_budget(self):
@@ -347,7 +364,7 @@ class ActionIconTest(Harness):
             self.spaces, {"car_online": True, "active_label": "A long project name",
                           "core_pulse": {"score": 90, "grade": "B+"}},
             stale_client=True, sub_pace="SUB Codex ~-50% · Grok ~-50% · Claude ~-50%", action_icons=True)
-        self.assertTrue(hud.startswith("🆘1 ✅1 ⏳1"))
+        self.assertTrue(hud.startswith("🆘1 🆕1 ⏳1"))
         self.assertTrue(hud.endswith("Claude ~-50%"))
         self.assertLessEqual(len(hud) + 3, status_lights.MAX_HUD_CHARS)
 
