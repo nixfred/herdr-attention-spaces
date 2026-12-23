@@ -18,6 +18,7 @@ class Harness(unittest.TestCase):
                     "HERDR_PLUGIN_CONFIG_DIR": self.tmp.name}
         self.spaces = []
         self.agents = []
+        self.terminals = []
         self.moves = []
         self.metadata_calls = []
         self.pane_calls = []
@@ -57,6 +58,8 @@ class Harness(unittest.TestCase):
             return {"workspaces": list(self.spaces)}
         if method == "agent.list":
             return {"agents": list(self.agents)}
+        if method == "pane.list":
+            return {"panes": self.agents + self.terminals}
         if method == "pane.read":
             self.assertLessEqual(timeout, 0.2)
             self.assertEqual(params["source"], "detection")
@@ -69,8 +72,12 @@ class Harness(unittest.TestCase):
             return {"read": {"text": text, "pane_id": pane_id}}
         if method == "pane.report_metadata":
             self.pane_calls.append(params)
-            agent = next(a for a in self.agents if a["pane_id"] == params["pane_id"])
-            agent.setdefault("tokens", {}).update(params["tokens"])
+            pane = next(a for a in self.agents + self.terminals if a["pane_id"] == params["pane_id"])
+            for key, value in params["tokens"].items():
+                if value is None:
+                    pane["tokens"].pop(key, None)
+                else:
+                    pane.setdefault("tokens", {})[key] = value
             return {}
         if method == "workspace.report_metadata":
             self.metadata_calls.append(params)
@@ -278,7 +285,7 @@ class ActionIconTest(Harness):
 
     def test_project_titles_share_a_two_column_icon_prefix(self):
         for state, prefix in (("working", "⏳"), ("sleeping", "💤"), ("blocked", "🆘"), ("done", "🆕"), ("viewed", "✅"),
-                              ("idle", "‖ "), ("unknown", "› ")):
+                              ("idle", "‖ "), ("unknown", "> "), ("unavailable", "🚫")):
             icon = status_lights.ACTION_ICONS[state]
             self.assertEqual(status_lights.project_title(icon, "Repo.UI"), prefix + "Repo UI")
 
@@ -322,6 +329,62 @@ class ActionIconTest(Harness):
         self.event()
         self.assertEqual(self.icons(), {"done": "🆕", "fresh": "▍▍", "shell": ">_"})
         self.assertEqual(self.agents[0]["tokens"]["action_icon"], "▍▍")
+
+    def test_shell_tab_does_not_inherit_background_results_or_activity(self):
+        for state, seq, icon, hud in (("done", 12, "🆕", "🆕1"), ("idle", 12, "✅", "○"),
+                                      ("idle", None, "▍▍", "○"), ("blocked", 15, "🆘", "🆘1"),
+                                      ("working", None, "⏳", "⏳1")):
+            with self.subTest(state=state, seq=seq):
+                self.populate([("pair", state, seq)])
+                self.agents[0]["tab_id"] = "pair:t1"
+                self.terminals = [dict(workspace_id="pair", tab_id="pair:t2", pane_id="pair:p2",
+                                       agent_status="unknown")]
+                space = self.spaces[0]
+                space["active_tab_id"] = "pair:t2"
+                self.event(name="tab.focused")
+                self.assertEqual(space["tokens"]["project_title"], "> pair")
+                self.assertEqual(self.agents[0]["tokens"]["action_icon"], icon)
+                self.assertEqual(status_lights.format_hud(self.spaces, action_icons=True), hud)
+                space["active_tab_id"] = "pair:t1"
+                self.event(name="tab.focused")
+                self.assertEqual(self.icons()["pair"], icon)
+                space["active_tab_id"] = "pair:t2"
+                status_lights.hud_workspaces("test", Path(self.tmp.name), True)
+                self.assertEqual(self.icons()["pair"], ">_")
+                self.assertEqual(space["agent_status"], state)
+
+    def test_exit_clears_only_plugin_badges_and_restore_failure_is_not_a_shell(self):
+        self.populate([("repo", "idle", 42)])
+        self.spaces[0]["active_tab_id"] = self.agents[0]["tab_id"] = "repo:t1"
+        self.event()
+        pane = self.agents.pop()
+        pane["tokens"]["other"] = "keep"
+        pane["agent_status"] = self.spaces[0]["agent_status"] = "unknown"
+        self.terminals = [pane]
+        self.event()
+        self.assertEqual(pane["tokens"], {"other": "keep"})
+        self.assertEqual(self.icons()["repo"], ">_")
+        pane["restore_error"] = "directory unavailable"
+        self.event()
+        self.assertEqual(self.icons()["repo"], "🚫")
+        self.assertFalse(self.event())
+
+    def test_active_split_priorities_exclude_agents_in_other_tabs(self):
+        self.populate([("repo", "blocked", 8)])
+        self.agents[0]["tab_id"] = "repo:t1"
+        self.spaces[0]["active_tab_id"] = "repo:t2"
+        self.agents.extend([dict(workspace_id="repo", pane_id="repo:p2", tab_id="repo:t2",
+                                 agent_status="idle", state_change_seq=2, completion_seq=2),
+                            dict(workspace_id="repo", pane_id="repo:p3", tab_id="repo:t2",
+                                 agent_status="done", state_change_seq=4, completion_seq=4)])
+        self.event()
+        self.assertEqual(self.icons()["repo"], "🆕")
+        self.agents[1]["agent_status"] = "working"
+        self.event()
+        self.assertEqual(self.icons()["repo"], "⏳")
+        self.agents[2]["agent_status"] = "blocked"
+        self.event()
+        self.assertEqual(self.icons()["repo"], "🆘")
 
     def test_unseen_tab_keeps_new_badge_until_last_finish_is_viewed(self):
         self.populate([("pair", "done", 10)])
@@ -405,6 +468,15 @@ class ScheduledWaitTest(Harness):
         with patch.object(status_lights, "check_and_notify_stale_client", return_value=False), \
                 patch.object(status_lights, "read_subscription_pace", return_value=""):
             return status_lights.run_hud(self.env)
+
+    def test_background_timer_stays_in_hud_while_project_shows_shell(self):
+        self.spaces[0]["active_tab_id"] = "repo:t2"
+        self.agents[0]["tab_id"] = "repo:t1"
+        self.terminals = [dict(workspace_id="repo", tab_id="repo:t2", pane_id="repo:p2",
+                               agent_status="unknown")]
+        self.assertEqual(self.hud(), "💤1")
+        self.assertEqual(self.spaces[0]["tokens"]["project_title"], "> repo")
+        self.assertEqual(self.agents[0]["tokens"]["project_title"], "💤repo")
 
     def test_wait_wake_finish_and_review_without_reordering(self):
         # The server stays working through sleep and wake, so neither emits an event.

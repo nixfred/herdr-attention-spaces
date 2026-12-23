@@ -88,10 +88,19 @@ rows = [[{ token = "$project_title", bold = true, dim = false }], ["agent", "tab
 🆘 means the agent needs input and ⏳ means it's working. 🆕 marks a
 finished result waiting for review. Opening the finished pane changes
 its icon to ✅. A pause mark indicates an idle agent with no completion.
-`›` means Herdr has no known agent status. A viewed completion keeps
+`>` marks a terminal without a detected agent. 🚫 marks a tab where
+Herdr could not restore any panes. A viewed completion keeps
 its check only while its completion sequence matches the current state.
-The optional `--hud` counts only unseen finishes and refreshes missed
-icons and titles. Enable the plugin on each server before switching to
+
+Spaces follows each project's selected tab. With action icons enabled,
+one `pane.list` snapshot identifies terminals and failed restores, and
+clears old badges when agents exit. In a split, requests for help and
+running tasks take priority over results. Agents shows each agent's own
+icon, including results on background tabs. Sorting and the optional
+`--hud` still consider the whole project. The HUD counts only unseen
+finishes and refreshes missed icons and titles.
+
+Enable the plugin on each server before switching to
 this layout. To keep Herdr's native labels, use `["$action_icon", "workspace"]`
 instead of the title row.
 
@@ -103,7 +112,7 @@ setting defaults to off. When enabled, the plugin checks the last 16
 lines of each working Codex pane locally. It discards the text after
 matching and stores only the icon and project title in Herdr.
 
-An active sibling keeps the project at ⏳ and a request for help keeps
+An active sibling on the selected tab keeps ⏳ and a request for help keeps
 🆘. The HUD counts each waiting project once. Keep `--hud` enabled to
 refresh the icon when a timer starts or ends between Herdr events.
 The underlying turn, completion history, pins and sort order stay intact.

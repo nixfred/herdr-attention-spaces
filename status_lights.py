@@ -39,7 +39,9 @@ TITLE_TOKEN = "project_title"
 MAX_METADATA_CHARS = 80
 # Every icon occupies two terminal cells, including the quiet pause and shell prompt.
 ACTION_ICONS = {"blocked": "🆘", "done": "🆕", "viewed": "✅",
-                "working": "⏳", "sleeping": "💤", "idle": "▍▍", "unknown": ">_"}
+                "working": "⏳", "sleeping": "💤", "idle": "▍▍", "unknown": ">_", "unavailable": "🚫"}
+# Unlike the cross-project sort, live work in a split outranks an older result.
+TAB_PRIORITY = ("blocked", "working", "sleeping", "done", "viewed", "idle", "unknown", "unavailable")
 CODEX_WAIT = re.compile(
     r"(?:[•◦]\s+)?Waiting for next check \((?:\d+h )?(?:\d+m )?\d+s"
     r"(?: • [^()\n]{1,32} to interrupt)?\)(?: · .+)?"
@@ -501,7 +503,7 @@ def find_git_overlaps(spaces, agents=(), state_dir=None, key=None, now_ts=None, 
 
 def project_title(icon, label):
     """Use Herdr's two-cell detail indent for the icon, without a token separator."""
-    prefix = {">_": "› ", "▍▍": "‖ "}.get(icon, icon)
+    prefix = {">_": "> ", "▍▍": "‖ "}.get(icon, icon)
     name = " ".join(label.replace(".", " ").replace("·", " ").split())
     # Match Herdr's metadata normalization so a long title settles in one update.
     title = prefix + ("".join(c for c in name if c.isprintable()) or "Untitled")
@@ -533,7 +535,7 @@ def codex_waiting(socket_path, pane_id):
 
 
 def sync_action_icons(socket_path, spaces, agents, codex_wait_icon=False):
-    """Keep a viewed finish visible without promoting it to unseen Done."""
+    """Show the selected tab in Spaces and each individual result in Agents."""
     labels = {s["workspace_id"]: s.get("label") or s["workspace_id"] for s in spaces}
 
     def publish(kind, row, icon):
@@ -553,35 +555,62 @@ def sync_action_icons(socket_path, spaces, agents, codex_wait_icon=False):
         return True
 
     changed = False
-    viewed_finishes = set()
-    sleeping = set()
-    working = set()
+    by_workspace = {}
+    by_pane = {}
     for agent in agents:
         status = agent.get("agent_status")
         if status == "working" and codex_wait_icon:
             if (agent.get("agent") == "codex" and agent.get("pane_id")
                     and codex_waiting(socket_path, agent["pane_id"])):
                 status = "sleeping"
-                sleeping.add(agent["workspace_id"])
-            else:
-                working.add(agent["workspace_id"])
         seq = agent.get("completion_seq")
         if (status == "idle" and isinstance(seq, int) and seq > 0
                 and seq == agent.get("state_change_seq")):
             # Herdr reports unseen finishes as done and viewed ones as idle.
             status = "viewed"
-            viewed_finishes.add(agent["workspace_id"])
+        by_workspace.setdefault(agent["workspace_id"], set()).add(status)
+        by_pane[agent.get("pane_id")] = status
         changed |= publish("pane", agent, ACTION_ICONS.get(status, ACTION_ICONS["unknown"]))
 
-    # This is a display distinction only. Keep Herdr's status and sort order.
-    only_waiting = sleeping - working
+    # agent.list omits shells and failed restores. One pane snapshot covers all
+    # tabs, including inactive workspaces whose panes never have focused=true.
+    by_tab = {}
+    if any(space.get("active_tab_id") for space in spaces):
+        for pane in request(socket_path, "pane.list", {})["panes"]:
+            pid = pane["pane_id"]
+            status = pane.get("agent_status", "unknown")
+            if pane.get("restore_error"):
+                status = "unavailable"
+            elif pid in by_pane and status in ("idle", "working"):
+                # Apply completion/timer detail only if the snapshots agree.
+                detail = by_pane[pid]
+                if (status, detail) in (("idle", "viewed"), ("working", "sleeping")):
+                    status = detail
+            if pane.get("tab_id"):
+                key = (pane["workspace_id"], pane["tab_id"])
+                by_tab.setdefault(key, set()).add(status)
+            # A shell can retain the pane metadata of an agent that exited.
+            tokens = pane.get("tokens") or {}
+            if (pid not in by_pane and not pane.get("agent") and status == "unknown"
+                    and tokens.get(ACTION_TOKEN) in ACTION_ICONS.values() and TITLE_TOKEN in tokens):
+                request(socket_path, "pane.report_metadata", {
+                    "pane_id": pid, "source": PIN_SOURCE, "tokens": {ACTION_TOKEN: None, TITLE_TOKEN: None},
+                })
+                changed = True
+
     for space in spaces:
-        # Herdr already aggregates panes: blocked and working beat old finishes.
+        # Keep the workspace aggregate for counts, sorting and older servers.
+        wid = space["workspace_id"]
+        states = by_workspace.get(wid, set())
         status = space.get("agent_status")
-        if status == "working" and space["workspace_id"] in only_waiting:
+        if status == "working" and "sleeping" in states and "working" not in states:
             status = "sleeping"
-        if status == "idle" and space["workspace_id"] in viewed_finishes:
+        if status == "idle" and "viewed" in states:
             status = "viewed"
+        space["_hud_status"] = status
+        selected = by_tab.get((wid, space.get("active_tab_id")))
+        if selected:
+            status = next((state for state in TAB_PRIORITY if state in selected), "unknown")
         changed |= publish("workspace", space, ACTION_ICONS.get(status, ACTION_ICONS["unknown"]))
     return changed
 
@@ -1095,8 +1124,11 @@ def format_hud(spaces, viewer_status=None, viewer_badge=DEFAULT_VIEWER_BADGE, st
         counts["sleeping"] = 0
     for space in spaces:
         st = space.get("agent_status")
-        if action_icons and st == "working" and (space.get("tokens") or {}).get(ACTION_TOKEN) == ACTION_ICONS["sleeping"]:
-            st = "sleeping"
+        if action_icons and st == "working":
+            if "_hud_status" in space:
+                st = space["_hud_status"]
+            elif (space.get("tokens") or {}).get(ACTION_TOKEN) == ACTION_ICONS["sleeping"]:
+                st = "sleeping"
         if st in counts:
             counts[st] += 1
     icons = ACTION_ICONS if action_icons else {"blocked": "×", "done": "✓", "working": "◐"}
